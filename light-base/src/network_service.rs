@@ -4345,11 +4345,32 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     task.num_recent_connection_opening.saturating_sub(1);
             }
             WakeUpReason::CanStartConnect(expected_peer_id) => {
+                // An address the platform can't connect to right now is skipped but kept. An
+                // address it doesn't support at all is picked, and removed below.
+                let platform = &task.platform;
                 let Some(multiaddr) = task
                     .peering_strategy
-                    .pick_address_and_add_connection(&expected_peer_id)
+                    .pick_address_and_add_connection_filtered(&expected_peer_id, |multiaddr| {
+                        let Ok(multiaddr) = multiaddr::Multiaddr::from_bytes(multiaddr.to_vec())
+                        else {
+                            return true;
+                        };
+                        let connection_type = match address_parse::multiaddr_to_address(&multiaddr)
+                        {
+                            Ok(address_parse::AddressOrMultiStreamAddress::Address(address)) => {
+                                platform::ConnectionType::from(&address)
+                            }
+                            Ok(address_parse::AddressOrMultiStreamAddress::MultiStreamAddress(
+                                address,
+                            )) => platform::ConnectionType::from(&address),
+                            Err(_) => return true,
+                        };
+                        !platform.supports_connection_type(connection_type)
+                            || platform.can_connect_now(connection_type)
+                    })
                 else {
-                    // There is no address for that peer in the address book.
+                    // There is no address for that peer in the address book, or none that can be
+                    // connected to right now.
                     task.network.gossip_remove_desired_all(
                         &expected_peer_id,
                         service::GossipKind::ConsensusTransactions,
