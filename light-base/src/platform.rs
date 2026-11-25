@@ -85,7 +85,7 @@ pub trait PlatformRef: UnwindSafe + Clone + Send + Sync + 'static {
     /// Potentially returned by [`PlatformRef::read_write_access`].
     ///
     /// Typically `&'a std::io::Error`.
-    type StreamErrorRef<'a>: fmt::Display + fmt::Debug;
+    type StreamErrorRef<'a>: StreamError;
 
     /// `Future` returned by [`PlatformRef::connect_stream`].
     type StreamConnectFuture: Future<Output = Self::Stream> + Send + 'static;
@@ -265,17 +265,6 @@ pub trait PlatformRef: UnwindSafe + Clone + Send + Sync + 'static {
         stream: Pin<&'a mut Self::Stream>,
     ) -> Result<Self::ReadWriteAccess<'a>, Self::StreamErrorRef<'a>>;
 
-    /// Returns the application error code with which the remote reset the stream, given an
-    /// error returned by [`PlatformRef::read_write_access`].
-    ///
-    /// Returns `None` if the stream failed for another reason, if the transport has no such
-    /// codes, or if the platform doesn't know the code.
-    ///
-    /// The default implementation always returns `None`.
-    fn stream_reset_code(&self, _error: &Self::StreamErrorRef<'_>) -> Option<u32> {
-        None
-    }
-
     /// Returns a future that becomes ready when [`PlatformRef::read_write_access`] should be
     /// called again on this stream.
     ///
@@ -325,6 +314,33 @@ pub enum MultiStreamHandshakeInfo {
     /// Raw WebTransport connection, with no additional handshake information.
     WebTransport,
 }
+
+/// Error that happened on a stream. See [`PlatformRef::StreamErrorRef`].
+///
+/// Any type that implements [`fmt::Display`] and [`fmt::Debug`] can implement this trait with
+/// an empty `impl` block, since every method has a default. `light-base` implements it for
+/// references and, with the `std` feature, for [`std::io::Error`].
+pub trait StreamError: fmt::Display + fmt::Debug {
+    /// Returns the application error code with which the remote reset the stream, if the
+    /// transport has such codes and the platform knows it. For WebTransport, this is the code
+    /// of `RESET_STREAM` or `STOP_SENDING`.
+    ///
+    /// Returns `None` if the stream failed for another reason, if the transport has no such
+    /// codes, or if the platform doesn't know the code. The default implementation always
+    /// returns `None`.
+    fn remote_reset_code(&self) -> Option<u32> {
+        None
+    }
+}
+
+impl<T: StreamError + ?Sized> StreamError for &T {
+    fn remote_reset_code(&self) -> Option<u32> {
+        (**self).remote_reset_code()
+    }
+}
+
+#[cfg(feature = "std")]
+impl StreamError for std::io::Error {}
 
 /// Direction in which a substream has been opened. See [`PlatformRef::next_substream`].
 #[derive(Debug)]

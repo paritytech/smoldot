@@ -714,12 +714,6 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             stream,
         })
     }
-
-    /// For WebTransport, this is the stream error code of `RESET_STREAM` or `STOP_SENDING`.
-    /// Some browsers don't report it, in which case this returns `None`.
-    fn stream_reset_code(&self, error: &Self::StreamErrorRef<'_>) -> Option<u32> {
-        error.code
-    }
 }
 
 pub(crate) struct ReadWriteAccess<'a> {
@@ -976,6 +970,14 @@ fn remove_pending_streams(
 pub(crate) struct StreamError {
     message: String,
     code: Option<u32>,
+}
+
+impl smoldot_light::platform::StreamError for StreamError {
+    /// For WebTransport, this is the stream error code of `RESET_STREAM` or `STOP_SENDING`.
+    /// Some browsers don't report it, in which case this returns `None`.
+    fn remote_reset_code(&self) -> Option<u32> {
+        self.code
+    }
 }
 
 static STATE: Mutex<NetworkState> = Mutex::new(NetworkState {
@@ -1590,9 +1592,8 @@ mod webtransport_tests {
             let stream = STATE.try_lock().unwrap().streams.remove(&key).unwrap();
             let error = stream.reset.unwrap();
             assert_eq!(alloc::string::ToString::to_string(&error), "reset by peer");
-            let platform = PlatformRef {};
             assert_eq!(
-                smoldot_light::platform::PlatformRef::stream_reset_code(&platform, &error),
+                smoldot_light::platform::StreamError::remote_reset_code(&error),
                 code
             );
         }
