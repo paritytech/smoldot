@@ -1226,6 +1226,9 @@ pub struct LifecycleState {
     pub phase: LifecyclePhase,
     /// Number of peers currently connected on this chain.
     pub num_peers: u32,
+    /// Number of peers with an open statement substream. Always 0 if the chain runs without
+    /// the statement protocol.
+    pub num_statement_peers: u32,
     pub health: LifecycleHealth,
 }
 
@@ -1674,11 +1677,12 @@ mod tests {
         let connecting = LifecycleState {
             phase: LifecyclePhase::Connecting,
             num_peers: 0,
+            num_statement_peers: 0,
             health: LifecycleHealth::Ok,
         };
         assert_eq!(
             serde_json::to_string(&connecting).unwrap(),
-            r#"{"phase":{"kind":"connecting"},"numPeers":0,"health":{"kind":"ok"}}"#
+            r#"{"phase":{"kind":"connecting"},"numPeers":0,"numStatementPeers":0,"health":{"kind":"ok"}}"#
         );
 
         let syncing = LifecycleState {
@@ -1687,6 +1691,7 @@ mod tests {
                 target: 29400,
             },
             num_peers: 7,
+            num_statement_peers: 2,
             health: LifecycleHealth::Stalled {
                 reason: LifecycleStallReason::NoProgress,
             },
@@ -1694,7 +1699,7 @@ mod tests {
         let json = serde_json::to_string(&syncing).unwrap();
         assert_eq!(
             json,
-            r#"{"phase":{"kind":"syncing","at":1200,"target":29400},"numPeers":7,"health":{"kind":"stalled","reason":"noProgress"}}"#
+            r#"{"phase":{"kind":"syncing","at":1200,"target":29400},"numPeers":7,"numStatementPeers":2,"health":{"kind":"stalled","reason":"noProgress"}}"#
         );
         assert_eq!(
             serde_json::from_str::<LifecycleState>(&json).unwrap(),

@@ -99,6 +99,9 @@ pub struct LifecycleState {
     pub phase: Phase,
     /// Number of peers currently connected on this chain.
     pub num_peers: u32,
+    /// Number of peers with an open statement substream. Always 0 if the chain runs without
+    /// the statement protocol.
+    pub num_statement_peers: u32,
     pub health: Health,
 }
 
@@ -107,6 +110,7 @@ impl Default for LifecycleState {
         LifecycleState {
             phase: Phase::Connecting,
             num_peers: 0,
+            num_statement_peers: 0,
             health: Health::Ok,
         }
     }
@@ -179,12 +183,12 @@ pub(crate) fn start<TPlat: PlatformRef>(
         }
     });
 
-    // Drives `LifecycleState::num_peers` and `LifecycleState::health` by polling the network
-    // service. Polling (rather than subscribing to network events) keeps this task from ever
-    // slowing down the networking. The poll is frequent during the first minutes after a
-    // subscriber appears, where an embedder is most likely to display the state, and relaxed
-    // afterwards or once the chain is running with peers. Nothing is polled while the state
-    // has no subscriber.
+    // Drives `LifecycleState::num_peers`, `LifecycleState::num_statement_peers` and
+    // `LifecycleState::health` by polling the network service. Polling (rather than
+    // subscribing to network events) keeps this task from ever slowing down the networking. The
+    // poll is frequent during the first minutes after a subscriber appears, where an embedder is
+    // most likely to display the state, and relaxed afterwards or once the chain is running with
+    // peers. Nothing is polled while the state has no subscriber.
     platform.spawn_task("lifecycle-watchdog".into(), {
         let lifecycle_service = Arc::downgrade(&lifecycle_service);
         let network_service_chain = Arc::downgrade(network_service_chain);
@@ -214,12 +218,16 @@ pub(crate) fn start<TPlat: PlatformRef>(
                     continue;
                 }
 
-                let num_peers = {
+                let (num_peers, num_statement_peers) = {
                     let Some(network_service_chain) = network_service_chain.upgrade() else {
                         return;
                     };
-                    u32::try_from(network_service_chain.peers_list().await.count())
-                        .unwrap_or(u32::MAX)
+                    let num_peers = network_service_chain.peers_list().await.count();
+                    let num_statement_peers = network_service_chain.num_statement_peers().await;
+                    (
+                        u32::try_from(num_peers).unwrap_or(u32::MAX),
+                        u32::try_from(num_statement_peers).unwrap_or(u32::MAX),
+                    )
                 };
                 let has_peers = num_peers > 0;
                 let Some(lifecycle_service) = lifecycle_service.upgrade() else {
@@ -250,6 +258,7 @@ pub(crate) fn start<TPlat: PlatformRef>(
                 lifecycle_service
                     .update(|s| {
                         s.num_peers = num_peers;
+                        s.num_statement_peers = num_statement_peers;
                         s.health = health;
                     })
                     .await;

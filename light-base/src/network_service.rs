@@ -935,6 +935,16 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
             .unwrap();
         rx.await.unwrap().into_iter()
     }
+
+    /// Returns the number of peers with an open statement substream.
+    pub async fn num_statement_peers(&self) -> usize {
+        let (tx, rx) = oneshot::channel();
+        self.messages_tx
+            .send(ToBackgroundChain::NumStatementPeers { result: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1197,6 +1207,9 @@ enum ToBackgroundChain {
     },
     PeersList {
         result: oneshot::Sender<Vec<PeerId>>,
+    },
+    NumStatementPeers {
+        result: oneshot::Sender<usize>,
     },
 }
 
@@ -2537,6 +2550,16 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     total: all_peers.len(),
                 };
 
+                let metrics = &task.network[chain_id].metrics;
+                if broadcast.sent == 0 {
+                    metrics.statements_submit_not_sent.inc();
+                } else {
+                    metrics.statements_submitted.inc();
+                    metrics
+                        .statements_submit_recipients
+                        .add(u64::try_from(broadcast.sent).unwrap_or(u64::MAX));
+                }
+
                 log!(
                     &task.platform,
                     Debug,
@@ -2652,6 +2675,17 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                         )
                         .cloned()
                         .collect(),
+                );
+            }
+            WakeUpReason::MessageForChain(
+                chain_id,
+                ToBackgroundChain::NumStatementPeers { result },
+            ) => {
+                let _ = result.send(
+                    task.network
+                        .gossip_connected_peers(chain_id, service::GossipKind::Statement)
+                        .collect::<BTreeSet<_>>()
+                        .len(),
                 );
             }
             WakeUpReason::ReopenSecondaries { chain_id, peer_id } => {
@@ -3913,6 +3947,11 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 if statements.is_empty() {
                     continue;
                 }
+
+                task.network[chain_id]
+                    .metrics
+                    .statements_received
+                    .add(u64::try_from(statements.len()).unwrap_or(u64::MAX));
 
                 task.statement_event_pending_send = Some((
                     chain_id,
