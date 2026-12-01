@@ -1,9 +1,7 @@
 changes:
-  - section: changed
+  - section: fixed
     description: |
-      Once a chain is synced, smoldot moves its gossip slots away from the chain
-      spec bootnodes, one slot every 30 seconds, to other known peers. A freed
-      bootnode can't take a slot of that chain again for 5 minutes. Before, the
-      bootnodes kept the slots they got at start, so they reached their limit of
-      light peers under load.
-fixes: [3471]
+      Yamux now delivers all the data of a frame with the FIN flag before
+      closing the reading side of the substream. Before, part of that data
+      could be lost.
+related: [3415]
