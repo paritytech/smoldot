@@ -473,7 +473,7 @@ function renderChart(cfg) {
 
   let svg = "";
   for (const tv of yTicks) {
-    svg += `<line class="grid" x1="${M.l}" x2="${W - M.r}" y1="${y(tv)}" y2="${y(tv)}"/>`;
+    svg += `<line class="gridline" x1="${M.l}" x2="${W - M.r}" y1="${y(tv)}" y2="${y(tv)}"/>`;
     svg += `<text class="tick" x="${M.l - 6}" y="${y(tv) + 3}" text-anchor="end">${fmtVal(tv, cfg.unit)}</text>`;
   }
   const xTickCount = 5;
@@ -630,7 +630,7 @@ h2 { font-size: 15px; margin: 28px 0 10px; color: var(--ink2); text-transform: c
 .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--ink2); margin: 2px 0 4px; }
 .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; }
 svg { width: 100%; height: auto; display: block; }
-.grid-line, .grid { stroke: var(--grid); stroke-width: 1; }
+.gridline { stroke: var(--grid); stroke-width: 1; }
 .axis { stroke: var(--axis); stroke-width: 1; }
 .tick, .endlbl { fill: var(--muted); font-size: 11px; font-family: inherit; }
 .endlbl { fill: var(--ink2); }
