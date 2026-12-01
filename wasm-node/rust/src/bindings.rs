@@ -545,7 +545,7 @@ pub extern "C" fn connection_multi_stream_set_handshake_info(
 /// (and, in the case of a multi-stream connection, the stream itself) must be in the `Open` state.
 ///
 /// On WebTransport only, an empty message means remote FIN. Report it once, after all
-/// received bytes; never use empty messages for nonterminal chunks. Buffered data remains
+/// received bytes; never send an empty message before the end. Buffered data remains
 /// readable and the sending half stays open. Other transports ignore empty messages.
 ///
 /// Assign a so-called "buffer index" (a `u32`) representing the buffer containing the message,

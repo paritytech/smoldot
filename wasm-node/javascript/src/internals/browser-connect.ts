@@ -604,7 +604,7 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         if (!connectionOpen)
             return;
         connectionOpen = false;
-        for (const [id, stream] of streams)
+        for (const [id, stream] of Array.from(streams))
             disposeStream(id, stream);
         if (incoming)
             void incoming.cancel().catch(() => {}).finally(() => incoming?.releaseLock());
@@ -736,7 +736,7 @@ function connectWebTransport(config: ConnectionConfig): Connection {
                 if (graceful) {
                     connectionDropped = true;
                     // Queued writes keep the session alive after Rust drops its final handle.
-                    void Promise.all([...drainingStreams]).then(() => stop());
+                    void Promise.all(Array.from(drainingStreams)).then(() => stop());
                 } else {
                     // Also cancels a reset report that is still pending.
                     connectionDropped = true;

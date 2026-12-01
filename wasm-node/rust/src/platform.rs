@@ -1050,7 +1050,7 @@ enum ConnectionInner {
 }
 
 struct Stream {
-    /// Includes bytes moved into StreamWrapper until the protocol consumes them.
+    /// Includes bytes moved into `StreamWrapper` until the protocol consumes them.
     retained_bytes: usize,
     /// Remote FIN received. Queued bytes remain readable before EOF.
     read_closed: bool,
@@ -1422,6 +1422,7 @@ pub(crate) fn stream_reset(
 #[cfg(test)]
 mod webtransport_tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn address_abi_vectors() {

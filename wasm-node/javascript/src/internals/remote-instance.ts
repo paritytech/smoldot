@@ -87,7 +87,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
     const pendingDeliveries = new Map<number, { bytes: number, resolve: () => void }>();
     const capacityWaiters = new Set<() => void>();
     const wakeCapacityWaiters = () => {
-        for (const wake of capacityWaiters) wake();
+        for (const wake of Array.from(capacityWaiters)) wake();
         capacityWaiters.clear();
     };
     const deliver = async (message: ClientToServer & { connectionId: number }, bytes = 0) => {
@@ -124,7 +124,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
             case "wasm-panic":
             case "executor-shutdown": {
                 webTransportConnections.clear();
-                for (const delivery of pendingDeliveries.values()) delivery.resolve();
+                for (const delivery of Array.from(pendingDeliveries.values())) delivery.resolve();
                 pendingDeliveries.clear();
                 pendingDeliveryBytes = 0;
                 wakeCapacityWaiters();

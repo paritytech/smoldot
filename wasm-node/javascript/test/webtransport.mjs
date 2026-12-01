@@ -138,7 +138,10 @@ function fakeWasm(t, exports = {}) {
     const original = WebAssembly.instantiate;
     const memory = new WebAssembly.Memory({ initial: 1 });
     const wasm = { memory, bindings: undefined };
-    WebAssembly.instantiate = async (_, imports) => {
+    WebAssembly.instantiate = async (module, imports) => {
+        // Node itself also instantiates modules lazily (undici's HTTP parser on Node 22).
+        if (!imports?.smoldot)
+            return original.call(WebAssembly, module, imports);
         wasm.bindings = imports.smoldot;
         return { exports: { memory, init() { }, advance_execution() { }, ...exports } };
     };
