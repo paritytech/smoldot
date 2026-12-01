@@ -175,6 +175,12 @@ their entries by hand.
 Add the `no-changelog` label to the release PR, since it edits
 `CHANGELOG.md`.
 
+If other PRs merge into `main` while the release PR is open, the release
+branch must be updated, which brings their prdoc files into it. `check-prdoc`
+then fails on the release PR. Run `python3 .github/scripts/prdoc.py release
+<X.Y.Z>` again: it adds the new entries to the existing `## <X.Y.Z>` section
+and deletes the files. Commit and push.
+
 ---
 
 ## 6. Verify locally

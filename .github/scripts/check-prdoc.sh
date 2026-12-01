@@ -13,6 +13,22 @@ WORK="$(mktemp -d)"
 
 errors=()
 missing=false
+release=false
+
+# A release PR deletes the prdoc files it turns into its CHANGELOG section. Files still
+# there came from PRs merged into `main` after that, and were merged into this branch.
+if [[ "$HEAD_REF" == release/* && "$HEAD_REPO" == "$REPO" ]]; then
+    release=true
+    version="X.Y.Z"
+    [[ "$HEAD_REF" =~ ^release/npm-smoldot-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] && version="${BASH_REMATCH[1]}"
+    if ! left="$(gh api "repos/$REPO/contents/prdoc?ref=$HEAD_SHA" \
+            --jq '.[] | select(.type == "file") | .name | select(test("^[^.].*\\.prdoc$"))')"; then
+        errors+=("Could not list \`prdoc/\` of this PR through the GitHub API. Re-run the check.")
+    elif [ -n "$left" ]; then
+        files="$(printf '%s\n' "$left" | tr -c 'a-zA-Z0-9._\n-' '?' | sed 's|.*|`prdoc/&`|' | paste -sd, - | sed 's/,/, /g')"
+        errors+=("This release PR still has prdoc files: $files. They come from PRs merged into \`main\` after the CHANGELOG section was written. Run \`python3 .github/scripts/prdoc.py release $version\`, which adds them to the \`## $version\` section and deletes them, then commit and push.")
+    fi
+fi
 
 # The PR's files are listed as `<status> <path>`. A rename also lists its old path as
 # `removed`. Control characters in names become `?`, so one name can't span two lines.
@@ -93,7 +109,7 @@ fi
     echo "$MARKER"
     echo "### Changelog entry needed"
     echo
-    echo "Changes to \`wasm-node/CHANGELOG.md\` are written at release time from \`prdoc/<name>.prdoc\` files added by each PR, so that PRs don't conflict on it. See [\`prdoc/README.md\`](https://github.com/$REPO/blob/main/prdoc/README.md)."
+    [ "$release" = true ] || echo "Changes to \`wasm-node/CHANGELOG.md\` are written at release time from \`prdoc/<name>.prdoc\` files added by each PR, so that PRs don't conflict on it. See [\`prdoc/README.md\`](https://github.com/$REPO/blob/main/prdoc/README.md)."
     echo
     for e in "${errors[@]}"; do
         echo "- $e"
@@ -111,7 +127,7 @@ EOF
         echo "[Create \`$PRDOC\` from the template]($url), then edit the description. Any other name works too, for example the branch name."
         echo
     fi
-    echo "If this PR has no user-visible change (refactor, tests, CI, docs), a maintainer can add the \`no-changelog\` label instead."
+    [ "$release" = true ] || echo "If this PR has no user-visible change (refactor, tests, CI, docs), a maintainer can add the \`no-changelog\` label instead."
 } > "$WORK/comment.md"
 
 cat "$WORK/comment.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"

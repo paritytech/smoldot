@@ -29,6 +29,9 @@ memory of past releases.
   entries: read the PR diffs of user-visible changes that have no entry,
   and propose wording fixes, since PR titles and prdoc text can mislead
   (e.g. `wasm32v1-unknown` in title vs `wasm32v1-none` in code).
+  If the release branch is later updated with `main` and `check-prdoc`
+  reports leftover prdoc files, run the same command again; it adds them
+  to the existing section.
 - Step 6: run `cargo publish --dry-run --locked --allow-dirty -p smoldot`.
   Skip the `smoldot-light` dry-run when `smoldot` is also being bumped
   (it fails on path-dep resolution against crates.io).

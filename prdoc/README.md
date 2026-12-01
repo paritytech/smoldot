@@ -47,6 +47,8 @@ skipped automatically. Release PRs also carry the label.
 - The PR deletes or renames a prdoc file that is already on `main`, without
   the `no-changelog` label.
 - The PR adds a `pr_<N>.prdoc` file where `N` is not this PR's number.
+- The PR is a release PR (a `release/*` branch) and still has prdoc files,
+  even with the `no-changelog` label. See below.
 
 A description must be one paragraph without lists, since it becomes one
 CHANGELOG line.
@@ -65,3 +67,8 @@ these files take effect only once merged.
 `python3 .github/scripts/prdoc.py release <X.Y.Z>` inserts the new section under
 `## Unreleased` in `wasm-node/CHANGELOG.md` and deletes the files. Git history
 keeps them. See `docs/RELEASING.md`.
+
+If PRs merge into `main` while the release PR is open, updating the release
+branch brings their prdoc files into it, and CI fails. Run the same command
+again: it adds the new entries to the existing `## <X.Y.Z>` section and deletes
+the files. Then commit and push.

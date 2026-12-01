@@ -141,18 +141,26 @@ def pr_number(path):
     if git("rev-parse", "--is-shallow-repository") == "true":
         raise PrdocError("the clone is shallow, so the commit that added it can't be found; run `git fetch --unshallow`")
     # The commit on main that added the file: a squash merge `... (#N)` or a merge commit.
-    subject = git(
-        "log", "-1", "--first-parent", "--diff-filter=A",
-        "--format=%s", "--", str(path.relative_to(ROOT)),
-    )
-    if not subject:
-        raise PrdocError("no commit adds it; commit it, or rename it to `pr_<PR number>.prdoc`")
-    m = PR_SUBJECT.search(subject)
-    if not m:
-        raise PrdocError(
-            f"no PR number in the subject of the commit that added it ({subject!r}), rename it to `pr_<PR number>.prdoc`"
+    # On a release branch, a file merged from main is first seen in a `Merge branch 'main'`
+    # commit, so follow its second parent back to main.
+    rev = "HEAD"
+    while True:
+        out = git(
+            "log", "-1", "--first-parent", "--diff-filter=A",
+            "--format=%P%x00%s", rev, "--", str(path.relative_to(ROOT)),
         )
-    return int(m.group(1) or m.group(2))
+        if not out:
+            raise PrdocError("no commit adds it; commit it, or rename it to `pr_<PR number>.prdoc`")
+        parents, subject = out.split("\0", 1)
+        m = PR_SUBJECT.search(subject)
+        if m:
+            return int(m.group(1) or m.group(2))
+        parents = parents.split()
+        if len(parents) != 2:
+            raise PrdocError(
+                f"no PR number in the subject of the commit that added it ({subject!r}), rename it to `pr_<PR number>.prdoc`"
+            )
+        rev = parents[1]
 
 
 def cmd_check(files):
@@ -166,6 +174,32 @@ def cmd_check(files):
             print(f"error: {f}: {e}", file=sys.stderr)
             failed = True
     return 1 if failed else 0
+
+
+def render(heading, sections):
+    lines = [heading]
+    for section in SECTIONS:
+        if sections.get(section):
+            lines += ["", f"### {section.capitalize()}", ""] + sections[section]
+    if not any(sections.values()):
+        lines += ["", "No user-visible changes."]
+    return "\n".join(lines) + "\n"
+
+
+def parse_section(text):
+    sections = {}
+    current = None
+    for line in text.splitlines()[1:]:
+        m = re.fullmatch(r"### (\w+)", line)
+        if m and m.group(1).lower() in SECTIONS:
+            current = sections.setdefault(m.group(1).lower(), [])
+        elif line.strip() in ("", "No user-visible changes."):
+            continue
+        elif current is None:
+            raise PrdocError(f"unexpected line outside a `###` heading: {line!r}")
+        else:
+            current.append(line)
+    return sections
 
 
 def cmd_release(version, date):
@@ -185,20 +219,7 @@ def cmd_release(version, date):
         prdocs.append(prdoc)
     prdocs.sort(key=lambda p: (p["pr"], p["path"].name))
 
-    lines = [f"## {version} - {date}"]
-    for section in SECTIONS:
-        entries = [bullet(p, c) for p in prdocs for c in p["changes"] if c["section"] == section]
-        if entries:
-            lines += ["", f"### {section.capitalize()}", ""] + entries
-    if not prdocs:
-        lines += ["", "No user-visible changes."]
-    new_section = "\n".join(lines) + "\n"
-
     changelog = CHANGELOG.read_text(encoding="utf-8")
-    # Running release twice would add the same version again, since the prdoc files are gone.
-    if f"\n## {version} " in changelog:
-        print(f"error: {CHANGELOG} already has a `## {version}` section", file=sys.stderr)
-        return 1
     marker = "## Unreleased\n"
     if changelog.count(marker) != 1:
         print(f"error: expected exactly one `{marker.strip()}` in {CHANGELOG}", file=sys.stderr)
@@ -208,7 +229,34 @@ def cmd_release(version, date):
     if not rest.startswith("## "):
         print(f"error: `{marker.strip()}` is not empty, move its entries to prdoc files", file=sys.stderr)
         return 1
-    CHANGELOG.write_text(f"{head}{marker}\n{new_section}\n{rest}", encoding="utf-8")
+
+    # Running release again for the same version, for example after merging main into the
+    # release branch, adds the new entries to the section written by the first run.
+    if rest.startswith(f"## {version} "):
+        end = rest.find("\n## ")
+        current, rest = (rest, "") if end == -1 else (rest[: end + 1], rest[end + 1 :])
+        if not prdocs:
+            print(f"no prdoc files, `## {version}` is unchanged")
+            return 0
+        try:
+            sections = parse_section(current)
+        except PrdocError as e:
+            print(f"error: `## {version}` in {CHANGELOG}: {e}", file=sys.stderr)
+            return 1
+        heading = current.splitlines()[0]
+    elif f"\n## {version} " in changelog:
+        print(f"error: {CHANGELOG} has a `## {version}` section that is not the latest one", file=sys.stderr)
+        return 1
+    else:
+        sections = {}
+        heading = f"## {version} - {date}"
+
+    for p in prdocs:
+        for c in p["changes"]:
+            sections.setdefault(c["section"], []).append(bullet(p, c))
+    new_section = render(heading, sections)
+    rest = rest.lstrip("\n")
+    CHANGELOG.write_text(f"{head}{marker}\n{new_section}" + (f"\n{rest}" if rest else ""), encoding="utf-8")
 
     for f in files:
         f.unlink()
