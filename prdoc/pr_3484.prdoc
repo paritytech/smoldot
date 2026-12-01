@@ -1,0 +1,9 @@
+changes:
+  - section: added
+    description: |
+      Add network traffic metrics to `sudo_unstable_metrics`:
+      `networkBytesReceivedTotal` and `networkBytesSentTotal` for the whole
+      client, and `networkProtocolBytesTotal` and `networkProtocolMessagesTotal`
+      per chain, with `protocol` and `direction` labels. On WebRTC, only the
+      data channel payloads are counted.
+fixes: [3415]
