@@ -203,7 +203,7 @@ fn run_call_with_proof(function_to_call: &str, proof: &[u8], trie_root: &[u8; 32
             }
             RuntimeCall::StorageGet(req) => {
                 let value = req.value_from_proof(&proof, trie_root).unwrap();
-                execution = req.inject_value(value.map(|(v, vers)| (iter::once(v), vers)));
+                execution = req.inject_value_from_proof(value);
             }
             _ => unreachable!(),
         }

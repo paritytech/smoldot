@@ -69,11 +69,8 @@ fn validate_from_proof() {
             runtime_call::RuntimeCall::Finished(Ok(_)) => return, // Success,
             runtime_call::RuntimeCall::Finished(Err(_)) => panic!(),
             runtime_call::RuntimeCall::StorageGet(get) => {
-                let value = call_proof
-                    .storage_value(main_trie_root, get.key().as_ref())
-                    .unwrap();
-                validation_in_progress =
-                    get.inject_value(value.map(|(val, ver)| (iter::once(val), ver)));
+                let value = get.value_from_proof(&call_proof, main_trie_root).unwrap();
+                validation_in_progress = get.inject_value_from_proof(value);
             }
             runtime_call::RuntimeCall::NextKey(nk) => {
                 let next_key = call_proof

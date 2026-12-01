@@ -680,27 +680,59 @@ impl StorageGet {
         }
     }
 
-    /// Finds in the given proof the value to pass to [`StorageGet::inject_value`].
+    /// Finds in the given proof the value to pass to [`StorageGet::inject_value_from_proof`].
     ///
     /// `trie_root` must be the root of the trie the request reads from, as indicated by
     /// [`StorageGet::child_trie`].
     ///
-    /// If the runtime only needs to know whether the value exists, an empty value is returned
-    /// in place of the actual value. This works even if the proof only contains the hash of the
-    /// value, which is what full nodes put in proofs for `ext_storage_exists_version_1`.
+    /// If the runtime only needs to know whether the value exists, [`ValueFromProof::Exists`] is
+    /// returned in place of the actual value. This works even if the proof only contains the hash
+    /// of the value, which is what full nodes put in proofs for `ext_storage_exists_version_1`.
     pub fn value_from_proof<'a>(
         &self,
         proof: &'a trie::proof_decode::DecodedTrieProof<impl AsRef<[u8]>>,
         trie_root: &[u8; 32],
-    ) -> Result<Option<(&'a [u8], TrieEntryVersion)>, trie::proof_decode::IncompleteProofError>
-    {
-        if !self.is_existence_check() {
-            return proof.storage_value(trie_root, self.key().as_ref());
+    ) -> Result<ValueFromProof<'a>, trie::proof_decode::IncompleteProofError> {
+        let key = self.key();
+        if self.is_existence_check() {
+            return Ok(if proof.storage_value_exists(trie_root, key.as_ref())? {
+                ValueFromProof::Exists
+            } else {
+                ValueFromProof::Absent
+            });
         }
 
-        Ok(proof
-            .storage_value_exists(trie_root, self.key().as_ref())?
-            .then_some((&[], TrieEntryVersion::V1)))
+        Ok(match proof.storage_value(trie_root, key.as_ref())? {
+            Some((value, version)) => ValueFromProof::Value(value, version),
+            None => ValueFromProof::Absent,
+        })
+    }
+
+    /// Injects a value found with [`StorageGet::value_from_proof`].
+    ///
+    /// # Panic
+    ///
+    /// Panics if `value` is [`ValueFromProof::Exists`] but the runtime needs the value itself,
+    /// which can happen if `value` was found for a different request.
+    ///
+    pub fn inject_value_from_proof(mut self, value: ValueFromProof) -> RuntimeCall {
+        match value {
+            ValueFromProof::Value(value, version) => {
+                self.inject_value(Some((iter::once(value), version)))
+            }
+            ValueFromProof::Absent => self.inject_value(None::<(iter::Empty<&[u8]>, _)>),
+            ValueFromProof::Exists => {
+                match (self.inner.vm, self.inner.root_calculation.as_ref()) {
+                    (host::HostVm::ExternalStorageGet(req), None) if req.is_existence_check() => {
+                        self.inner.vm = req.resume(Some((&[], 0)));
+                    }
+                    _ => panic!(
+                        "ValueFromProof::Exists injected into a request that needs the value"
+                    ),
+                }
+                self.inner.run()
+            }
+        }
     }
 
     /// Injects the corresponding storage value.
@@ -752,6 +784,18 @@ impl StorageGet {
 
         self.inner.run()
     }
+}
+
+/// Storage value found in a proof. See [`StorageGet::value_from_proof`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueFromProof<'a> {
+    /// The storage value.
+    Value(&'a [u8], TrieEntryVersion),
+    /// There is a storage value. Only returned if the runtime only needs to know whether the
+    /// value exists.
+    Exists,
+    /// There is no storage value.
+    Absent,
 }
 
 /// Fetching the key that follows a given one is required in order to continue.

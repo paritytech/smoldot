@@ -2306,7 +2306,7 @@ impl<TSrc, TRq> BuildChainInformation<TSrc, TRq> {
                             }
                         };
 
-                    get.inject_value(value.map(|(val, ver)| (iter::once(val), ver)))
+                    get.inject_value_from_proof(value)
                 }
                 chain_information::build::InProgress::NextKey(nk) => {
                     // TODO: child tries not supported
