@@ -1,0 +1,8 @@
+changes:
+  - section: changed
+    description: |
+      A submitted statement goes to the connected statement peers that are
+      among the 20 closest known peers of one of its topics, instead of to every
+      statement peer. Other statement peers are added when fewer than five take
+      it.
+fixes: [3380]
