@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      A GrandPa commit counts only the pre-commits on its target or on a known
+      descendant of it towards the 2/3 threshold. Before, votes on unknown
+      blocks counted too. A commit without enough confirmed votes stays pending
+      until more blocks are known.
