@@ -34,8 +34,8 @@ python3 .github/scripts/prdoc.py check
 ## No changelog entry
 
 Add the `no-changelog` label to PRs without a user-visible change: refactors,
-tests, CI, docs, dependency bumps with no effect for users. Dependabot PRs are
-skipped automatically. Release PRs also carry the label.
+tests, CI, docs, dependency bumps with no effect for users. Dependabot PRs and
+release PRs are skipped automatically.
 
 ## CI
 
@@ -47,8 +47,8 @@ skipped automatically. Release PRs also carry the label.
 - The PR deletes or renames a prdoc file that is already on `main`, without
   the `no-changelog` label.
 - The PR adds a `pr_<N>.prdoc` file where `N` is not this PR's number.
-- The PR is a release PR (a `release/*` branch) and still has prdoc files,
-  even with the `no-changelog` label. See below.
+- The PR is a release PR (a `release/*` branch) and still has prdoc files.
+  This is the only check run on a release PR. See below.
 
 A description must be one paragraph without lists, since it becomes one
 CHANGELOG line.

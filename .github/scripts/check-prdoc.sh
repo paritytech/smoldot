@@ -17,8 +17,10 @@ release=false
 
 # A release PR deletes the prdoc files it turns into its CHANGELOG section. Files still
 # there came from PRs merged into `main` after that, and were merged into this branch.
+# The other checks don't apply to it, with or without the `no-changelog` label.
 if [[ "$HEAD_REF" == release/* && "$HEAD_REPO" == "$REPO" ]]; then
     release=true
+    SKIP=true
     version="X.Y.Z"
     [[ "$HEAD_REF" =~ ^release/npm-smoldot-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] && version="${BASH_REMATCH[1]}"
     if ! left="$(gh api "repos/$REPO/contents/prdoc?ref=$HEAD_SHA" \

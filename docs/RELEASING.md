@@ -172,9 +172,6 @@ Read the result and edit the wording in `CHANGELOG.md` if needed. Also check
 prdoc (for example merged with the `no-changelog` label by mistake), and add
 their entries by hand.
 
-Add the `no-changelog` label to the release PR, since it edits
-`CHANGELOG.md`.
-
 If other PRs merge into `main` while the release PR is open, the release
 branch must be updated, which brings their prdoc files into it. `check-prdoc`
 then fails on the release PR. Run `python3 .github/scripts/prdoc.py release
