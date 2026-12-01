@@ -29,6 +29,11 @@
 //! passes if `system_peers` on smoldot eventually lists B's peer-id — which
 //! can only happen after smoldot dials B directly, which can only happen
 //! after Kademlia surfaced B's address.
+//!
+//! B's address is on `127.0.0.1`. Smoldot drops such non-global addresses
+//! when discovered through Kademlia, unless one of the chain's bootnodes is
+//! itself non-global (`Chain::keep_non_global_addresses` in
+//! `light-base/src/network_service.rs`). This test also covers that rule.
 
 use anyhow::anyhow;
 use smoldot_e2e_tests::*;

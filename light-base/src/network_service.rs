@@ -87,6 +87,7 @@ pub use service::{
     ChainId, EncodedMerkleProof, PeerId, QueueNotificationError, SendBitswapMessageError,
 };
 
+mod dial_backoff;
 mod tasks;
 
 /// Delay between two attempts to reopen the transactions, GrandPa and statement substreams
@@ -281,6 +282,7 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
             connections_open_pool_restore_delay: config.connections_open_pool_restore_delay,
             num_recent_connection_opening: 0,
             next_recent_connection_restore: None,
+            dial_backoff: dial_backoff::DialBackoff::new(),
             platform: config.platform.clone(),
             metrics: metrics.clone(),
             open_gossip_links: BTreeMap::new(),
@@ -365,6 +367,7 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
                     num_references: NonZero::<usize>::new(1).unwrap(),
                     next_discovery_period: Duration::from_secs(2),
                     next_discovery_when: self.platform.now(),
+                    keep_non_global_addresses: false,
                     metrics: config.metrics,
                     statement_peering: config.statement_protocol.map(|affinity_config| {
                         let seed = || {
@@ -881,6 +884,11 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     ///
     /// The `important_nodes` parameter indicates whether these nodes are considered note-worthy
     /// and should have additional logging.
+    ///
+    /// > **Note**: If `important_nodes` is `true` and one of the addresses isn't reachable from
+    /// >           the public internet (loopback, private IP, `localhost`, ...), the chain stops
+    /// >           dropping such addresses when they are discovered through Kademlia. See
+    /// >           `Chain::keep_non_global_addresses` in this file.
     pub async fn discover(
         &self,
         list: impl IntoIterator<Item = (PeerId, impl IntoIterator<Item = Multiaddr>)>,
@@ -1085,6 +1093,66 @@ pub(crate) enum DiscoveredAddressDropReason {
     NotSupported,
     /// Address failed to parse.
     Invalid,
+    /// Address is not reachable from the public internet: loopback, private or link-local IP,
+    /// or a local hostname. Not used for chains with such a bootnode, see
+    /// [`Chain::keep_non_global_addresses`].
+    NonGlobal,
+}
+
+/// Returns `true` if the address parses and can't be reached from the public internet.
+fn is_non_global_multiaddr(addr: &Multiaddr) -> bool {
+    address_parse::multiaddr_to_address(addr).is_ok_and(|addr| is_non_global_address(&addr))
+}
+
+/// Returns `true` for addresses that can't be reached from the public internet.
+fn is_non_global_address(addr: &address_parse::AddressOrMultiStreamAddress) -> bool {
+    use core::net::IpAddr;
+    use platform::{Address, MultiStreamAddress};
+
+    let ip_non_global = |ip: &IpAddr| match ip {
+        IpAddr::V4(ip) => {
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                // 100.64.0.0/10 (carrier-grade NAT)
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(ip) => {
+            ip.is_loopback()
+                || ip.is_unspecified()
+                // fc00::/7 (unique local) and fe80::/10 (link-local)
+                || (ip.segments()[0] & 0xfe00) == 0xfc00
+                || (ip.segments()[0] & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback() || v4.is_private() || v4.is_link_local()
+                })
+        }
+    };
+    let host_non_global = |host: &str| {
+        let host = host.trim_end_matches('.');
+        host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+    };
+
+    match addr {
+        address_parse::AddressOrMultiStreamAddress::Address(
+            Address::TcpIp { ip, .. } | Address::WebSocketIp { ip, .. },
+        ) => ip_non_global(ip),
+        address_parse::AddressOrMultiStreamAddress::Address(
+            Address::TcpDns { hostname, .. } | Address::WebSocketDns { hostname, .. },
+        ) => host_non_global(hostname),
+        address_parse::AddressOrMultiStreamAddress::MultiStreamAddress(
+            MultiStreamAddress::WebRtc { ip, .. },
+        ) => ip_non_global(ip),
+        address_parse::AddressOrMultiStreamAddress::MultiStreamAddress(
+            MultiStreamAddress::WebRtcDns { hostname, .. },
+        ) => host_non_global(hostname),
+    }
 }
 
 /// Owned version of [`codec::ChildStorageProofRequestConfig`] for sending across channel.
@@ -1239,6 +1307,9 @@ struct BackgroundTask<TPlat: PlatformRef> {
 
     /// See [`Config::connections_open_pool_restore_delay`].
     connections_open_pool_restore_delay: Duration,
+
+    /// Ban duration of peers whose connections fail before the handshake.
+    dial_backoff: dial_backoff::DialBackoff<TPlat::Instant>,
 
     /// Every time a connection is opened, the value in this field is increased by one. After
     /// [`BackgroundTask::next_recent_connection_restore`] has yielded, the value is reduced by
@@ -1433,6 +1504,20 @@ struct Chain<TPlat: PlatformRef> {
     /// After [`Chain::next_discovery_when`] is reached, the following discovery happens after
     /// the given duration.
     next_discovery_period: Duration,
+
+    /// If `false`, addresses that aren't reachable from the public internet (see
+    /// [`is_non_global_address`]) are dropped when discovered through Kademlia. Nodes of public
+    /// networks often announce such addresses (e.g. their Docker or LAN IP), and dialing them
+    /// only fails, or worse, reaches an unrelated machine on the local network.
+    ///
+    /// Set to `true`, and never back to `false`, as soon as one of the bootnodes of the chain
+    /// has such an address (see [`NetworkServiceChain::discover`]). This is what keeps local
+    /// test networks (zombienet, `e2e-tests`), whose nodes all listen on `127.0.0.1`, working:
+    /// without it, their nodes couldn't discover each other.
+    ///
+    /// Addresses passed directly to [`NetworkServiceChain::discover`] (bootnodes, database,
+    /// `sudo_unstable_p2pDiscover`) are never filtered, whatever the value of this field.
+    keep_non_global_addresses: bool,
 
     /// `None` if the chain runs without the statement protocol.
     statement_peering: Option<StatementPeering<TPlat::Instant>>,
@@ -2615,6 +2700,24 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                         .insert_chain_peer(chain_id, peer_id.clone(), 30); // TODO: constant
 
                     for addr in addrs {
+                        // A bootnode with a non-global address means that this is a local
+                        // network. See `Chain::keep_non_global_addresses`.
+                        if important_nodes
+                            && !task.network[chain_id].keep_non_global_addresses
+                            && is_non_global_multiaddr(&addr)
+                        {
+                            log!(
+                                &task.platform,
+                                Debug,
+                                "network",
+                                "non-global-addresses-kept",
+                                chain = &task.network[chain_id].log_name,
+                                bootnode = peer_id,
+                                addr = &addr
+                            );
+                            task.network[chain_id].keep_non_global_addresses = true;
+                        }
+
                         let _ =
                             task.peering_strategy
                                 .insert_address(&peer_id, addr.into_bytes(), 10);
@@ -2670,7 +2773,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 let chain = &mut task.network[chain_id];
                 chain.next_discovery_when = task.platform.now() + chain.next_discovery_period;
                 chain.next_discovery_period =
-                    cmp::min(chain.next_discovery_period * 2, Duration::from_secs(120));
+                    cmp::min(chain.next_discovery_period * 2, Duration::from_secs(600));
                 task.chains_by_next_discovery.insert(
                     (chain.next_discovery_when.clone(), chain_id),
                     Box::pin(
@@ -2742,6 +2845,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 expected_peer_id,
                 id,
             }) => {
+                task.dial_backoff.on_handshake_finished(&peer_id);
                 let remote_addr =
                     Multiaddr::from_bytes(task.network.connection_remote_addr(id)).unwrap(); // TODO: review this unwrap
                 if let Some(expected_peer_id) = expected_peer_id.as_ref().filter(|p| **p != peer_id)
@@ -2824,13 +2928,17 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 // another existing connection or connection attempt with that same peer. However,
                 // it is not possible to be sure that we will reach 0 connections or connection
                 // attempts, and thus we ban the peer every time.
-                // Pre-handshake failures get a shorter ban: many parallel dials time out
+                // Pre-handshake failures start with a shorter ban: many parallel dials time out
                 // before any handshake completes, and a long slot-hold there dominates
-                // peer-discovery latency on restarts.
+                // peer-discovery latency on restarts. The ban then grows with each consecutive
+                // failure, so that unreachable peers aren't dialed again every few seconds. See
+                // the `dial_backoff` module.
                 let ban_duration = if handshake_finished {
+                    task.dial_backoff.on_handshaken_connection_shutdown();
                     Duration::from_secs(5)
                 } else {
-                    Duration::from_secs(2)
+                    task.dial_backoff
+                        .on_pre_handshake_failure(&peer_id, &task.platform.now())
                 };
                 task.network.gossip_remove_desired_all(
                     &peer_id,
@@ -3539,7 +3647,25 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                                     task.metrics.discovery_addresses_dropped.inc(reason);
                                     continue;
                                 }
-                                if platform::address_parse::multiaddr_to_address(&a)
+                                // Skipped for chains with a non-global bootnode, see
+                                // `Chain::keep_non_global_addresses`.
+                                if !task.network[chain_id].keep_non_global_addresses
+                                    && is_non_global_multiaddr(&a)
+                                {
+                                    let reason = DiscoveredAddressDropReason::NonGlobal;
+                                    log!(
+                                        &task.platform,
+                                        Debug,
+                                        "network",
+                                        "discovered-address-dropped",
+                                        chain = &task.network[chain_id].log_name,
+                                        reason,
+                                        peer_id,
+                                        addr = &a,
+                                        obtained_from = requestee_peer_id
+                                    );
+                                    task.metrics.discovery_addresses_dropped.inc(reason);
+                                } else if platform::address_parse::multiaddr_to_address(&a)
                                     .ok()
                                     .map_or(false, |addr| {
                                         task.platform.supports_connection_type((&addr).into())
@@ -3646,7 +3772,15 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     peering.topology.evict(&task.platform.now());
                 }
 
-                if any_new_peer {
+                // On a large DHT almost every response contains a new peer, so resetting the
+                // period on every new peer would run discovery every few seconds forever. Only
+                // reset it while the outgoing slots aren't full.
+                if any_new_peer
+                    && task
+                        .network
+                        .gossip_desired_num(chain_id, service::GossipKind::ConsensusTransactions)
+                        < task.network[chain_id].num_out_slots
+                {
                     task.network[chain_id].next_discovery_period = Duration::from_secs(2);
                 }
             }
@@ -4525,7 +4659,7 @@ fn pop_p2p_if_matches(
 mod tests {
     use super::{
         Role, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
-        dispatch_find_node_requests, pop_p2p_if_matches, service,
+        dispatch_find_node_requests, is_non_global_multiaddr, pop_p2p_if_matches, service,
     };
     use core::time::Duration;
     use rand_chacha::rand_core::SeedableRng as _;
@@ -4659,5 +4793,103 @@ mod tests {
             dispatch_find_node_requests(&mut network, &mut randomness, chain_id, &candidates, 3);
 
         assert!(started.is_empty());
+    }
+
+    fn non_global(addr: &str) -> bool {
+        is_non_global_multiaddr(&addr.parse::<Multiaddr>().unwrap())
+    }
+
+    const CERTHASH: &str = "uEiDDq4_xNyDorZBH3TlGazyJdOWSwvo4PUo5YHFMrvDE6g";
+
+    #[test]
+    fn non_global_ipv4() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.1.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "192.0.2.1",
+            "100.64.0.1",
+            "100.127.255.255",
+        ] {
+            assert!(non_global(&format!("/ip4/{ip}/tcp/30333")), "{ip}");
+            assert!(non_global(&format!("/ip4/{ip}/tcp/30333/ws")), "{ip}");
+        }
+        for ip in [
+            "1.1.1.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+        ] {
+            assert!(!non_global(&format!("/ip4/{ip}/tcp/30333")), "{ip}");
+            assert!(!non_global(&format!("/ip4/{ip}/tcp/30333/ws")), "{ip}");
+        }
+    }
+
+    #[test]
+    fn non_global_ipv6() {
+        for ip in [
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "febf::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.0.1",
+        ] {
+            assert!(non_global(&format!("/ip6/{ip}/tcp/30333")), "{ip}");
+            assert!(non_global(&format!("/ip6/{ip}/tcp/30333/ws")), "{ip}");
+        }
+        for ip in ["2001:4860::1", "fec0::1", "::ffff:1.1.1.1"] {
+            assert!(!non_global(&format!("/ip6/{ip}/tcp/30333")), "{ip}");
+        }
+    }
+
+    #[test]
+    fn non_global_hostnames() {
+        for host in [
+            "localhost",
+            "localhost.",
+            "node.localhost",
+            "node.local",
+            "node.internal",
+            "node.internal.",
+        ] {
+            for dns in ["dns", "dns4", "dns6"] {
+                assert!(non_global(&format!("/{dns}/{host}/tcp/30333")), "{host}");
+                assert!(non_global(&format!("/{dns}/{host}/tcp/30333/ws")), "{host}");
+                assert!(non_global(&format!("/{dns}/{host}/tcp/443/wss")), "{host}");
+            }
+        }
+        for host in ["example.com", "local.example.com", "notlocalhost"] {
+            assert!(!non_global(&format!("/dns/{host}/tcp/443/wss")), "{host}");
+        }
+    }
+
+    #[test]
+    fn non_global_webrtc() {
+        assert!(non_global(&format!(
+            "/ip4/192.168.1.1/udp/30333/webrtc-direct/certhash/{CERTHASH}"
+        )));
+        assert!(non_global(&format!(
+            "/ip6/::1/udp/30333/webrtc-direct/certhash/{CERTHASH}"
+        )));
+        assert!(!non_global(&format!(
+            "/ip4/1.1.1.1/udp/30333/webrtc-direct/certhash/{CERTHASH}"
+        )));
+    }
+
+    #[test]
+    fn unparsable_address_not_non_global() {
+        // Dropped as `not-supported` instead.
+        assert!(!non_global("/ip4/127.0.0.1/udp/30333"));
     }
 }

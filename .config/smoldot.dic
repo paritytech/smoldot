@@ -1,4 +1,4 @@
-231
+233
 ABI
 ACK
 API
@@ -155,6 +155,7 @@ lifecycle
 litep2p
 localhost
 lookups
+loopback
 merkle
 metadata
 msg
@@ -230,3 +231,4 @@ wantlist
 wasi
 wasm
 yamux
+zombienet
