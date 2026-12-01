@@ -1068,6 +1068,27 @@ impl<T: AsRef<[u8]>> DecodedTrieProof<T> {
         }
     }
 
+    /// Queries from the proof whether a storage value exists at the given key.
+    ///
+    /// Contrary to [`DecodedTrieProof::storage_value`], this works even if the proof only
+    /// contains the hash of the storage value.
+    ///
+    /// Returns an error if this couldn't be determined from the proof.
+    pub fn storage_value_exists(
+        &self,
+        trie_root_merkle_value: &[u8; 32],
+        key: &[u8],
+    ) -> Result<bool, IncompleteProofError> {
+        Ok(!matches!(
+            self.trie_node_info(
+                trie_root_merkle_value,
+                nibble::bytes_to_nibbles(key.iter().copied()),
+            )?
+            .storage_value,
+            StorageValue::None
+        ))
+    }
+
     /// Find in the proof the trie node that follows `key_before` in lexicographic order.
     ///
     /// If `or_equal` is `true`, then `key_before` is returned if it is equal to a node in the

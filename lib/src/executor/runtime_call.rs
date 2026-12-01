@@ -698,17 +698,9 @@ impl StorageGet {
             return proof.storage_value(trie_root, self.key().as_ref());
         }
 
-        let info = proof.trie_node_info(
-            trie_root,
-            trie::bytes_to_nibbles(self.key().as_ref().iter().copied()),
-        )?;
-        Ok(match info.storage_value {
-            trie::proof_decode::StorageValue::None => None,
-            trie::proof_decode::StorageValue::Known { inline: true, .. } => {
-                Some((&[], TrieEntryVersion::V0))
-            }
-            _ => Some((&[], TrieEntryVersion::V1)),
-        })
+        Ok(proof
+            .storage_value_exists(trie_root, self.key().as_ref())?
+            .then_some((&[], TrieEntryVersion::V1)))
     }
 
     /// Injects the corresponding storage value.
