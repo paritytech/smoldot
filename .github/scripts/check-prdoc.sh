@@ -26,7 +26,7 @@ if [[ "$HEAD_REF" == release/* && "$HEAD_REPO" == "$REPO" ]]; then
         errors+=("Could not list \`prdoc/\` of this PR through the GitHub API. Re-run the check.")
     elif [ -n "$left" ]; then
         files="$(printf '%s\n' "$left" | tr -c 'a-zA-Z0-9._\n-' '?' | sed 's|.*|`prdoc/&`|' | paste -sd, - | sed 's/,/, /g')"
-        errors+=("This release PR still has prdoc files: $files. They come from PRs merged into \`main\` after the CHANGELOG section was written. Run \`python3 .github/scripts/prdoc.py release $version\`, which adds them to the \`## $version\` section and deletes them, then commit and push.")
+        errors+=("This release PR still has prdoc files: $files. They come from PRs merged into \`main\` after the CHANGELOG section was written. Run this command, which adds them to the \`## $version\` section and deletes them, then commit and push:"$'\n\n  ```sh\n  '"python3 .github/scripts/prdoc.py release $version"$'\n  ```')
     fi
 fi
 
@@ -107,9 +107,13 @@ fi
 
 {
     echo "$MARKER"
-    echo "### Changelog entry needed"
-    echo
-    [ "$release" = true ] || echo "Changes to \`wasm-node/CHANGELOG.md\` are written at release time from \`prdoc/<name>.prdoc\` files added by each PR, so that PRs don't conflict on it. See [\`prdoc/README.md\`](https://github.com/$REPO/blob/main/prdoc/README.md)."
+    if [ "$release" = true ]; then
+        echo "### Release changelog out of date"
+    else
+        echo "### Changelog entry needed"
+        echo
+        echo "Changes to \`wasm-node/CHANGELOG.md\` are written at release time from \`prdoc/<name>.prdoc\` files added by each PR, so that PRs don't conflict on it. See [\`prdoc/README.md\`](https://github.com/$REPO/blob/main/prdoc/README.md)."
+    fi
     echo
     for e in "${errors[@]}"; do
         echo "- $e"
