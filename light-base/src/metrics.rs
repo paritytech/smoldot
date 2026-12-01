@@ -208,9 +208,14 @@ pub struct NetworkMetrics {
     pub connections_handshakes_finished: Counter,
     /// Connections closed, whether or not the handshake had finished.
     pub connections_shutdowns: Counter,
-    /// Bytes read from all connections, including the encryption and multiplexing framing.
+    /// Bytes read from all connections, as given by the platform.
+    ///
+    /// On TCP and WebSocket connections, this includes the Noise encryption and Yamux
+    /// framing. On WebRTC connections, it is the data channel payloads: the DTLS and SCTP
+    /// layers are handled by the platform and not counted.
     pub bytes_received: Counter,
-    /// Bytes written to all connections, including the encryption and multiplexing framing.
+    /// Bytes written to all connections, as given to the platform. See
+    /// [`NetworkMetrics::bytes_received`] for what is included.
     pub bytes_sent: Counter,
     /// Addresses obtained through discovery and discarded instead of stored.
     pub(crate) discovery_addresses_dropped: LabeledCounter<DiscoveredAddressDropReason>,
