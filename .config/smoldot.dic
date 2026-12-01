@@ -1,4 +1,4 @@
-231
+234
 ABI
 ACK
 API
@@ -15,6 +15,7 @@ CIDv1
 CLI
 ChaCha20
 Deno
+DER
 Deserialize/S
 DHT
 DNS
@@ -24,6 +25,7 @@ ECDH
 Ed25519
 Endian
 Enqueue/S
+EOF
 FFI
 FNV
 GrandPa
@@ -81,6 +83,7 @@ Wasm
 WebAssembly
 WebRTC
 WebSocket/M
+WebTransport
 Westend
 Yamux
 aborter

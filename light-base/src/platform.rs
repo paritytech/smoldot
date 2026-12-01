@@ -85,12 +85,12 @@ pub trait PlatformRef: UnwindSafe + Clone + Send + Sync + 'static {
     /// Potentially returned by [`PlatformRef::read_write_access`].
     ///
     /// Typically `&'a std::io::Error`.
-    type StreamErrorRef<'a>: fmt::Display + fmt::Debug;
+    type StreamErrorRef<'a>: StreamError;
 
     /// `Future` returned by [`PlatformRef::connect_stream`].
     type StreamConnectFuture: Future<Output = Self::Stream> + Send + 'static;
     /// `Future` returned by [`PlatformRef::connect_multistream`].
-    type MultiStreamConnectFuture: Future<Output = MultiStreamWebRtcConnection<Self::MultiStream>>
+    type MultiStreamConnectFuture: Future<Output = MultiStreamConnection<Self::MultiStream>>
         + Send
         + 'static;
     /// `Future` returned by [`PlatformRef::wait_read_write_again`].
@@ -205,16 +205,16 @@ pub trait PlatformRef: UnwindSafe + Clone + Send + Sync + 'static {
     /// [`PlatformRef::supports_connection_type`] returned `true` in the past.
     ///
     /// > **Note**: A so-called "multistream connection" is a connection made of multiple
-    /// >           substreams, and for which the opening and closing or substreams is handled by
+    /// >           substreams, and for which the opening and closing of substreams is handled by
     /// >           the environment rather than by smoldot itself. Most platforms do not need to
     /// >           support multistream connections. This function is in practice used in order
-    /// >           to support WebRTC connections when embedding smoldot-light within a web
-    /// >           browser.
+    /// >           to support WebRTC and WebTransport connections in a web browser.
     ///
     /// This function returns a `Future`. This `Future` **must** return as soon as possible, and
     /// must **not** wait for the connection to be established.
     /// In most scenarios, the `Future` returned by this function should immediately produce
     /// an output.
+    /// The returned [`MultiStreamConnection::handshake_info`] must match the requested transport.
     ///
     /// # Panic
     ///
@@ -293,14 +293,54 @@ pub enum LogLevel {
     Trace = 5,
 }
 
-/// Established multistream connection information. See [`PlatformRef::connect_multistream`].
+/// Multistream connection and its handshake information. See [`PlatformRef::connect_multistream`].
 #[derive(Debug)]
-pub struct MultiStreamWebRtcConnection<TConnection> {
-    /// Object representing the WebRTC connection.
+pub struct MultiStreamConnection<TConnection> {
+    /// Object representing the connection.
     pub connection: TConnection,
-    /// SHA256 hash of the TLS certificate used by the local node at the DTLS layer.
-    pub local_tls_certificate_sha256: [u8; 32],
+    /// Transport-specific information needed to use the connection.
+    pub handshake_info: MultiStreamHandshakeInfo,
 }
+
+/// Transport-specific handshake information for a multistream connection.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum MultiStreamHandshakeInfo {
+    /// Libp2p-specific WebRTC connection.
+    WebRtc {
+        /// SHA-256 hash of the local DTLS certificate, used in the Noise handshake.
+        /// May be zero if the connection was reset before the certificate was available.
+        local_tls_certificate_sha256: [u8; 32],
+    },
+    /// Raw WebTransport connection, with no additional handshake information.
+    WebTransport,
+}
+
+/// Error that happened on a stream. See [`PlatformRef::StreamErrorRef`].
+///
+/// Any type that implements [`fmt::Display`] and [`fmt::Debug`] can implement this trait with
+/// an empty `impl` block, since every method has a default. `light-base` implements it for
+/// references and, with the `std` feature, for [`std::io::Error`].
+pub trait StreamError: fmt::Display + fmt::Debug {
+    /// Returns the application error code with which the remote reset the stream, if the
+    /// transport has such codes and the platform knows it. For WebTransport, this is the code
+    /// of `RESET_STREAM` or `STOP_SENDING`.
+    ///
+    /// Returns `None` if the stream failed for another reason, if the transport has no such
+    /// codes, or if the platform doesn't know the code. The default implementation always
+    /// returns `None`.
+    fn remote_reset_code(&self) -> Option<u32> {
+        None
+    }
+}
+
+impl<T: StreamError + ?Sized> StreamError for &T {
+    fn remote_reset_code(&self) -> Option<u32> {
+        (**self).remote_reset_code()
+    }
+}
+
+#[cfg(feature = "std")]
+impl StreamError for std::io::Error {}
 
 /// Direction in which a substream has been opened. See [`PlatformRef::next_substream`].
 #[derive(Debug)]
@@ -352,6 +392,10 @@ pub enum ConnectionType {
     WebRtcIpv6,
     /// Libp2p-specific WebRTC flavour, with a domain name.
     WebRtcDns,
+    /// Raw WebTransport over HTTP/3, without a libp2p handshake or framing.
+    WebTransportIpv4,
+    /// Raw WebTransport over HTTP/3, without a libp2p handshake or framing.
+    WebTransportIpv6,
 }
 
 impl<'a> From<&'a Address<'a>> for ConnectionType {
@@ -394,6 +438,12 @@ impl<'a> From<&'a MultiStreamAddress<'a>> for ConnectionType {
                 ip: IpAddr::V6(_), ..
             } => ConnectionType::WebRtcIpv6,
             MultiStreamAddress::WebRtcDns { .. } => ConnectionType::WebRtcDns,
+            MultiStreamAddress::WebTransport {
+                ip: IpAddr::V4(_), ..
+            } => ConnectionType::WebTransportIpv4,
+            MultiStreamAddress::WebTransport {
+                ip: IpAddr::V6(_), ..
+            } => ConnectionType::WebTransportIpv6,
         }
     }
 }
@@ -465,6 +515,15 @@ pub enum DnsFamily {
 /// Address passed to [`PlatformRef::connect_multistream`].
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum MultiStreamAddress<'a> {
+    /// Raw bidirectional WebTransport streams, without a libp2p handshake or framing.
+    WebTransport {
+        /// IP address to connect to.
+        ip: IpAddr,
+        /// UDP port to connect to.
+        port: u16,
+        /// Non-empty list of SHA-256 hashes of acceptable DER server certificates.
+        cert_hashes: &'a [[u8; 32]],
+    },
     /// Libp2p-specific WebRTC flavour.
     ///
     /// The implementation the [`PlatformRef`] trait is responsible for opening the SCTP
