@@ -3772,15 +3772,12 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     peering.topology.evict(&task.platform.now());
                 }
 
-                // On a large DHT almost every response contains a new peer, so resetting the
-                // period on every new peer would run discovery every few seconds forever. Only
-                // reset it while the outgoing slots aren't full.
-                if any_new_peer
-                    && task
-                        .network
-                        .gossip_desired_num(chain_id, service::GossipKind::ConsensusTransactions)
-                        < task.network[chain_id].num_out_slots
-                {
+                if resets_discovery_period(
+                    &task.network,
+                    chain_id,
+                    task.network[chain_id].num_out_slots,
+                    any_new_peer,
+                ) {
                     task.network[chain_id].next_discovery_period = Duration::from_secs(2);
                 }
             }
@@ -4589,6 +4586,29 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
     }
 }
 
+/// Returns `true` if a discovery response should reset the period between two discoveries of
+/// the chain back to its minimum.
+///
+/// On a large DHT almost every response contains a new peer, so resetting the period on every
+/// new peer would run discovery every few seconds forever. The period is only reset while the
+/// outgoing slots aren't full.
+fn resets_discovery_period<TChain, TConn, TNow>(
+    network: &service::ChainNetwork<TChain, TConn, TNow>,
+    chain_id: service::ChainId,
+    num_out_slots: usize,
+    any_new_peer: bool,
+) -> bool
+where
+    TNow: Clone
+        + core::ops::Add<Duration, Output = TNow>
+        + core::ops::Sub<TNow, Output = Duration>
+        + Ord,
+{
+    any_new_peer
+        && network.gossip_desired_num(chain_id, service::GossipKind::ConsensusTransactions)
+            < num_out_slots
+}
+
 /// Starts find-node requests against `candidates` until `max` have started, each with a fresh
 /// random target key, and returns the `(request_target, requested_peer_id)` of each.
 ///
@@ -4659,7 +4679,8 @@ fn pop_p2p_if_matches(
 mod tests {
     use super::{
         Role, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
-        dispatch_find_node_requests, is_non_global_multiaddr, pop_p2p_if_matches, service,
+        dispatch_find_node_requests, is_non_global_multiaddr, pop_p2p_if_matches,
+        resets_discovery_period, service,
     };
     use core::time::Duration;
     use rand_chacha::rand_core::SeedableRng as _;
@@ -4779,6 +4800,61 @@ mod tests {
             })
             .unwrap();
         (network, chain_id)
+    }
+
+    #[test]
+    fn discovery_period_reset_only_with_new_peer_and_free_slots() {
+        let (mut network, chain_id) = empty_network();
+        let num_out_slots = 2;
+
+        assert!(!resets_discovery_period(
+            &network,
+            chain_id,
+            num_out_slots,
+            false
+        ));
+        assert!(resets_discovery_period(
+            &network,
+            chain_id,
+            num_out_slots,
+            true
+        ));
+
+        network.gossip_insert_desired(
+            chain_id,
+            peer(PEER_A),
+            service::GossipKind::ConsensusTransactions,
+        );
+        assert!(resets_discovery_period(
+            &network,
+            chain_id,
+            num_out_slots,
+            true
+        ));
+
+        network.gossip_insert_desired(
+            chain_id,
+            peer(PEER_B),
+            service::GossipKind::ConsensusTransactions,
+        );
+        assert!(!resets_discovery_period(
+            &network,
+            chain_id,
+            num_out_slots,
+            true
+        ));
+
+        network.gossip_remove_desired(
+            chain_id,
+            &peer(PEER_B),
+            service::GossipKind::ConsensusTransactions,
+        );
+        assert!(resets_discovery_period(
+            &network,
+            chain_id,
+            num_out_slots,
+            true
+        ));
     }
 
     // With no connections every candidate returns `NoConnection`, so all are skipped and no
