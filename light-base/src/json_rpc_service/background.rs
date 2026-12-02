@@ -769,6 +769,17 @@ pub(super) async fn run<TPlat: PlatformRef>(
         platform: config.platform,
     };
 
+    // The services of the chain are shared with the other `add_chain` calls of the same chain,
+    // and the call that started them may have left the statement protocol off.
+    if let Some(config) = &me.statement_protocol_config {
+        me.network_service
+            .enable_statement_protocol(network_service::TopicAffinityConfig {
+                bloom_seed: config.bloom_seed(),
+                false_positive_rate: config.false_positive_rate(),
+            })
+            .await;
+    }
+
     loop {
         // Yield at every loop in order to provide better tasks granularity.
         futures_lite::future::yield_now().await;
