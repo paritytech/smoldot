@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      A statement subscriber that reads slowly no longer stalls the whole
+      networking of the light client. The statements that arrive while its
+      queue is full are discarded.
+fixes: [3323]
