@@ -528,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn is_deliverable_requires_proof_and_future_expiry() {
+    fn is_deliverable_requires_topic_proof_and_future_expiry() {
         assert!(is_deliverable(&decoded_statement(true, FUTURE_EXPIRY), NOW));
         let mut no_topics = decoded_statement(true, FUTURE_EXPIRY);
         no_topics.topics.clear();
