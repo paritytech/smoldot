@@ -970,14 +970,10 @@ pub(super) async fn run<TPlat: PlatformRef>(
 
             WakeUpReason::MustSubscribeStatementEvents => {
                 debug_assert!(me.statement_events_rx.is_none());
+                // After a closed receiver the peers send every matching statement again. A
+                // subscription drops the ones that it delivered, as far back as
+                // `max_seen_statements` reaches.
                 me.statement_events_rx = Some(me.network_service.subscribe_statements().await);
-
-                // A closed receiver means that statements were missed. The peers send them
-                // again once they get the filter again, and the subscriptions drop the
-                // statements that they already delivered.
-                if !me.statement_subscriptions.is_empty() {
-                    me.schedule_statement_affinity_update();
-                }
             }
 
             WakeUpReason::NetworkStatementsReceived(mut statements) => {

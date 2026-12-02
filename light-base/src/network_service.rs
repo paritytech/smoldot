@@ -517,9 +517,10 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     /// it holds, then `None`.
     ///
     /// When `None` is yielded and the [`NetworkService`] is still alive, call
-    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`, then
-    /// [`NetworkServiceChain::update_topic_affinity`], because a peer that gets the filter again
-    /// sends again the statements that match it.
+    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`. The peers
+    /// then send again every statement that matches the topic affinity, the ones that the old
+    /// `Receiver` yielded included. A peer on the first version of the statement protocol reads
+    /// no topic affinity and sends nothing again.
     pub async fn subscribe_statements(&self) -> async_channel::Receiver<StatementEvent> {
         let (tx, rx) = async_channel::bounded(128);
 
@@ -1915,6 +1916,10 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 ToBackgroundChain::SubscribeStatements { sender },
             ) => {
                 task.statement_event_senders.push((chain_id, sender));
+
+                // A subscriber that registers again missed statements. A peer that gets the
+                // filter that it already holds sends every matching statement again.
+                send_affinity_filter(&mut task, chain_id);
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -2511,23 +2516,8 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     task.next_peer_steering = Some(Box::pin(task.platform.sleep(Duration::ZERO)));
                 }
 
-                task.current_affinity_filter
-                    .insert(chain_id, filter.clone());
-                if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
-                    let mut to_remove = Vec::new();
-                    for peer_id in peers.iter() {
-                        if let Err(
-                            SendTopicAffinityError::NoConnection
-                            | SendTopicAffinityError::ProtocolV1,
-                        ) = task.network.send_topic_affinity(peer_id, chain_id, &filter)
-                        {
-                            to_remove.push(peer_id.clone());
-                        }
-                    }
-                    for peer_id in &to_remove {
-                        peers.remove(peer_id);
-                    }
-                }
+                task.current_affinity_filter.insert(chain_id, filter);
+                send_affinity_filter(&mut task, chain_id);
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -4465,6 +4455,22 @@ fn pop_p2p_if_matches(
     }
 }
 
+/// Sends the affinity filter of the chain to every peer that reads one.
+fn send_affinity_filter<TPlat: PlatformRef>(task: &mut BackgroundTask<TPlat>, chain_id: ChainId) {
+    let Some(filter) = task.current_affinity_filter.get(&chain_id) else {
+        return;
+    };
+    let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) else {
+        return;
+    };
+    peers.retain(|peer_id| {
+        !matches!(
+            task.network.send_topic_affinity(peer_id, chain_id, filter),
+            Err(SendTopicAffinityError::NoConnection | SendTopicAffinityError::ProtocolV1)
+        )
+    });
+}
+
 /// Sends a statement event to the subscribers of the chain, and returns the number of
 /// subscribers whose channel is full.
 ///
@@ -4618,7 +4624,21 @@ mod tests {
 
     #[test]
     fn statement_event_removes_full_and_closed_subscribers() {
-        let (_network, chain_id) = empty_network();
+        let (mut network, chain_id) = empty_network();
+        let other_chain_id = network
+            .add_chain(service::ChainConfig {
+                user_data: (),
+                genesis_hash: [1; 32],
+                fork_id: None,
+                block_number_bytes: 4,
+                grandpa_protocol_config: None,
+                allow_inbound_block_requests: false,
+                best_hash: [1; 32],
+                best_number: 0,
+                role: Role::Light,
+                enable_statement_protocol: false,
+            })
+            .unwrap();
         let event = StatementEvent::StatementsNotification {
             peer_id: peer(PEER_A),
             statements: Vec::new(),
@@ -4628,29 +4648,32 @@ mod tests {
         let (free_tx, free_rx) = async_channel::bounded(1);
         let (closed_tx, closed_rx) = async_channel::bounded(1);
         drop(closed_rx);
+        let (other_chain_tx, other_chain_rx) = async_channel::bounded(1);
         let mut senders = vec![
             (chain_id, full_tx),
             (chain_id, closed_tx),
             (chain_id, free_tx),
+            (other_chain_id, other_chain_tx),
         ];
 
         assert_eq!(
             dispatch_statement_event(&mut senders, chain_id, event.clone()),
             0
         );
-        assert_eq!(senders.len(), 2);
+        assert_eq!(senders.len(), 3);
         free_rx.try_recv().unwrap();
 
         // The first subscriber never read its event. It keeps that event and loses its channel,
         // and only the second subscriber gets the next event.
         assert_eq!(dispatch_statement_event(&mut senders, chain_id, event), 1);
-        assert_eq!(senders.len(), 1);
+        assert_eq!(senders.len(), 2);
         full_rx.try_recv().unwrap();
         assert!(matches!(
             full_rx.try_recv(),
             Err(async_channel::TryRecvError::Closed)
         ));
         assert_eq!(free_rx.len(), 1);
+        assert!(other_chain_rx.is_empty());
     }
 
     // With no connections every candidate returns `NoConnection`, so all are skipped and no
