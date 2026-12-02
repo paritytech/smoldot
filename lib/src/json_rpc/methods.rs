@@ -1227,7 +1227,8 @@ pub struct LifecycleState {
     /// Number of peers currently connected on this chain.
     pub num_peers: u32,
     /// Number of peers with an open statement substream. Always 0 if the chain runs without
-    /// the statement protocol.
+    /// the statement protocol. Can be above `num_peers`, as peers connected only for statements
+    /// are not counted in `num_peers`.
     pub num_statement_peers: u32,
     pub health: LifecycleHealth,
 }

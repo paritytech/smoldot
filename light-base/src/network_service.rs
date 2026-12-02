@@ -936,15 +936,23 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
         rx.await.unwrap().into_iter()
     }
 
-    /// Returns the number of peers with an open statement substream.
-    pub async fn num_statement_peers(&self) -> usize {
+    /// Returns the number of peers in [`NetworkServiceChain::peers_list`] and the number of
+    /// peers with an open statement substream.
+    pub async fn peer_counts(&self) -> PeerCounts {
         let (tx, rx) = oneshot::channel();
         self.messages_tx
-            .send(ToBackgroundChain::NumStatementPeers { result: tx })
+            .send(ToBackgroundChain::PeerCounts { result: tx })
             .await
             .unwrap();
         rx.await.unwrap()
     }
+}
+
+/// See [`NetworkServiceChain::peer_counts`].
+#[derive(Debug, Clone, Copy)]
+pub struct PeerCounts {
+    pub num_peers: usize,
+    pub num_statement_peers: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -1208,8 +1216,8 @@ enum ToBackgroundChain {
     PeersList {
         result: oneshot::Sender<Vec<PeerId>>,
     },
-    NumStatementPeers {
-        result: oneshot::Sender<usize>,
+    PeerCounts {
+        result: oneshot::Sender<PeerCounts>,
     },
 }
 
@@ -2677,16 +2685,21 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                         .collect(),
                 );
             }
-            WakeUpReason::MessageForChain(
-                chain_id,
-                ToBackgroundChain::NumStatementPeers { result },
-            ) => {
-                let _ = result.send(
-                    task.network
+            WakeUpReason::MessageForChain(chain_id, ToBackgroundChain::PeerCounts { result }) => {
+                let _ = result.send(PeerCounts {
+                    num_peers: task
+                        .network
+                        .gossip_connected_peers(
+                            chain_id,
+                            service::GossipKind::ConsensusTransactions,
+                        )
+                        .count(),
+                    num_statement_peers: task
+                        .network
                         .gossip_connected_peers(chain_id, service::GossipKind::Statement)
                         .collect::<BTreeSet<_>>()
                         .len(),
-                );
+                });
             }
             WakeUpReason::ReopenSecondaries { chain_id, peer_id } => {
                 // Refused if the link is gone meanwhile.

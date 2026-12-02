@@ -222,11 +222,10 @@ pub(crate) fn start<TPlat: PlatformRef>(
                     let Some(network_service_chain) = network_service_chain.upgrade() else {
                         return;
                     };
-                    let num_peers = network_service_chain.peers_list().await.count();
-                    let num_statement_peers = network_service_chain.num_statement_peers().await;
+                    let counts = network_service_chain.peer_counts().await;
                     (
-                        u32::try_from(num_peers).unwrap_or(u32::MAX),
-                        u32::try_from(num_statement_peers).unwrap_or(u32::MAX),
+                        u32::try_from(counts.num_peers).unwrap_or(u32::MAX),
+                        u32::try_from(counts.num_statement_peers).unwrap_or(u32::MAX),
                     )
                 };
                 let has_peers = num_peers > 0;
