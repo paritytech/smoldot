@@ -1,0 +1,6 @@
+changes:
+  - section: changed
+    description: |
+      A statement without topics is now rejected. Submitting one answers invalid
+      with the reason noTopics, and one received from a peer reaches no
+      subscription. Full nodes reject such statements since polkadot-sdk#13904.
