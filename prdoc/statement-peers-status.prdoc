@@ -1,0 +1,12 @@
+changes:
+  - section: added
+    description: |
+      `lifecycle_unstable_followEvent` now has a `numStatementPeers` field, the
+      number of peers with an open statement substream.
+  - section: added
+    description: |
+      `sudo_unstable_metrics` now reports `statementsSubmittedTotal` (with
+      outcome `sent` or `notSent`), `statementSubmitRecipientsTotal` and
+      `statementsReceivedTotal`.
+fixes: []
+related: []
