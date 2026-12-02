@@ -769,8 +769,6 @@ pub(super) async fn run<TPlat: PlatformRef>(
         platform: config.platform,
     };
 
-    // The services of the chain are shared with the other `add_chain` calls of the same chain,
-    // and the call that started them may have left the statement protocol off.
     if let Some(config) = &me.statement_protocol_config {
         me.network_service
             .enable_statement_protocol(network_service::TopicAffinityConfig {

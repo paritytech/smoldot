@@ -2578,13 +2578,11 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 chain_id,
                 ToBackgroundChain::EnableStatementProtocol { config },
             ) => {
-                if task.network[chain_id].statement_peering.is_some() {
-                    continue;
+                if task.network[chain_id].statement_peering.is_none() {
+                    task.network[chain_id].statement_peering =
+                        Some(new_statement_peering(&task.platform, config));
+                    task.network.enable_statement_protocol(chain_id);
                 }
-
-                task.network[chain_id].statement_peering =
-                    Some(new_statement_peering(&task.platform, config));
-                task.network.enable_statement_protocol(chain_id);
             }
             WakeUpReason::MessageForChain(
                 chain_id,
