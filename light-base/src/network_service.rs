@@ -512,12 +512,14 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     ///
     /// Note that this function is `async`, but it should return very quickly.
     ///
-    /// The `Receiver` **must** be polled continuously. When the channel is full, the statement
-    /// notifications that arrive are discarded.
+    /// The `Receiver` **must** be polled continuously. A statement notification that arrives
+    /// when the channel is full closes the channel: the `Receiver` yields the notifications that
+    /// it holds, then `None`.
     ///
-    /// The `Receiver` never yields `None` unless the [`NetworkService`] crashes or is destroyed.
-    /// If `None` is yielded and the [`NetworkService`] is still alive, you should call
-    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`.
+    /// When `None` is yielded and the [`NetworkService`] is still alive, call
+    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`, then
+    /// [`NetworkServiceChain::update_topic_affinity`], because a peer that gets the filter again
+    /// sends again the statements that match it.
     pub async fn subscribe_statements(&self) -> async_channel::Receiver<StatementEvent> {
         let (tx, rx) = async_channel::bounded(128);
 
@@ -3800,7 +3802,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     continue;
                 }
 
-                let num_statements = statements.len();
                 let num_full_subscribers = dispatch_statement_event(
                     &mut task.statement_event_senders,
                     chain_id,
@@ -3814,9 +3815,8 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                         &task.platform,
                         Debug,
                         "network",
-                        "statements-notification-discarded",
+                        "statement-subscribers-closed",
                         chain = &task.network[chain_id].log_name,
-                        num_statements,
                         num_full_subscribers,
                     );
                 }
@@ -4468,8 +4468,9 @@ fn pop_p2p_if_matches(
 /// Sends a statement event to the subscribers of the chain, and returns the number of
 /// subscribers whose channel is full.
 ///
-/// A subscriber with a full channel misses the event, because waiting for it would stall the
-/// events of every other protocol. A subscriber with a closed channel is removed.
+/// A subscriber with a full or closed channel is removed. Waiting for a full channel would
+/// stall the events of every other protocol, and its closing tells the subscriber that it
+/// missed statements, see [`NetworkServiceChain::subscribe_statements`].
 fn dispatch_statement_event(
     senders: &mut Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
     chain_id: ChainId,
@@ -4484,7 +4485,7 @@ fn dispatch_statement_event(
             Ok(()) => true,
             Err(async_channel::TrySendError::Full(_)) => {
                 num_full_subscribers += 1;
-                true
+                false
             }
             Err(async_channel::TrySendError::Closed(_)) => false,
         }
@@ -4616,7 +4617,7 @@ mod tests {
     }
 
     #[test]
-    fn statement_event_skips_full_subscriber_and_removes_closed_one() {
+    fn statement_event_removes_full_and_closed_subscribers() {
         let (_network, chain_id) = empty_network();
         let event = StatementEvent::StatementsNotification {
             peer_id: peer(PEER_A),
@@ -4640,10 +4641,15 @@ mod tests {
         assert_eq!(senders.len(), 2);
         free_rx.try_recv().unwrap();
 
-        // The first subscriber never read its event, and only the second one gets the next.
+        // The first subscriber never read its event. It keeps that event and loses its channel,
+        // and only the second subscriber gets the next event.
         assert_eq!(dispatch_statement_event(&mut senders, chain_id, event), 1);
-        assert_eq!(senders.len(), 2);
-        assert_eq!(full_rx.len(), 1);
+        assert_eq!(senders.len(), 1);
+        full_rx.try_recv().unwrap();
+        assert!(matches!(
+            full_rx.try_recv(),
+            Err(async_channel::TryRecvError::Closed)
+        ));
         assert_eq!(free_rx.len(), 1);
     }
 
