@@ -1,0 +1,20 @@
+changes:
+  - section: changed
+    description: |
+      Peers that fail before the handshake are now banned for 2 seconds,
+      doubling per consecutive failure up to 5 minutes, instead of a flat 2
+      seconds.
+  - section: changed
+    description: |
+      Addresses discovered through Kademlia that aren't reachable from the
+      public internet (loopback, private IPs, `localhost`, ...) are now
+      dropped, unless one of the chain's bootnodes has such an address.
+  - section: changed
+    description: |
+      Peer discovery no longer runs every few seconds once the outgoing slots
+      are full, and its longest period goes from 2 to 10 minutes.
+  - section: changed
+    description: |
+      The limit of 10 addresses per discovered peer now only counts usable
+      addresses.
+fixes: [3414]
