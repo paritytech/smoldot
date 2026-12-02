@@ -19,4 +19,10 @@ changes:
       while the outgoing slots aren't full, and its longest period goes from
       2 to 10 minutes. On large networks discovery no longer runs every few
       seconds.
+  - section: changed
+    description: |
+      At most 10 addresses of each peer discovered through Kademlia are kept,
+      as before, but unusable ones (unsupported transport, non-global, wrong
+      peer ID, invalid) no longer count towards that limit, so usable
+      addresses further down the list are no longer lost.
 fixes: [3414]

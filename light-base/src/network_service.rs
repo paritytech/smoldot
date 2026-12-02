@@ -3620,39 +3620,72 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 // initial 2s interval rather than continuing to back off — Kademlia is
                 // making progress, walk the DHT eagerly.
                 let mut any_new_peer = false;
-                for (peer_id, mut addrs) in nodes {
-                    // Make sure to not insert too many address for a single peer.
-                    // While the .
-                    if addrs.len() >= 10 {
-                        addrs.truncate(10);
-                    }
-
-                    let mut valid_addrs = Vec::with_capacity(addrs.len());
-                    for addr in addrs {
-                        match Multiaddr::from_bytes(addr) {
-                            Ok(mut a) => {
-                                if !pop_p2p_if_matches(&mut a, &peer_id) {
-                                    let reason = DiscoveredAddressDropReason::PeerIdMismatch;
-                                    log!(
-                                        &task.platform,
-                                        Debug,
-                                        "network",
-                                        "discovered-address-dropped",
-                                        chain = &task.network[chain_id].log_name,
-                                        reason,
-                                        announced_peer_id = peer_id,
-                                        addr = &a,
-                                        obtained_from = requestee_peer_id
-                                    );
-                                    task.metrics.discovery_addresses_dropped.inc(reason);
-                                    continue;
+                for (peer_id, addrs) in nodes {
+                    let valid_addrs =
+                        first_usable_addresses(addrs, MAX_DISCOVERED_ADDRESSES_PER_PEER, |addr| {
+                            match Multiaddr::from_bytes(addr) {
+                                Ok(mut a) => {
+                                    if !pop_p2p_if_matches(&mut a, &peer_id) {
+                                        let reason = DiscoveredAddressDropReason::PeerIdMismatch;
+                                        log!(
+                                            &task.platform,
+                                            Debug,
+                                            "network",
+                                            "discovered-address-dropped",
+                                            chain = &task.network[chain_id].log_name,
+                                            reason,
+                                            announced_peer_id = peer_id,
+                                            addr = &a,
+                                            obtained_from = requestee_peer_id
+                                        );
+                                        task.metrics.discovery_addresses_dropped.inc(reason);
+                                        return None;
+                                    }
+                                    // Skipped for chains with a non-global bootnode, see
+                                    // `Chain::keep_non_global_addresses`.
+                                    if !task.network[chain_id].keep_non_global_addresses
+                                        && is_non_global_multiaddr(&a)
+                                    {
+                                        let reason = DiscoveredAddressDropReason::NonGlobal;
+                                        log!(
+                                            &task.platform,
+                                            Debug,
+                                            "network",
+                                            "discovered-address-dropped",
+                                            chain = &task.network[chain_id].log_name,
+                                            reason,
+                                            peer_id,
+                                            addr = &a,
+                                            obtained_from = requestee_peer_id
+                                        );
+                                        task.metrics.discovery_addresses_dropped.inc(reason);
+                                        None
+                                    } else if platform::address_parse::multiaddr_to_address(&a)
+                                        .ok()
+                                        .map_or(false, |addr| {
+                                            task.platform.supports_connection_type((&addr).into())
+                                        })
+                                    {
+                                        Some(a)
+                                    } else {
+                                        let reason = DiscoveredAddressDropReason::NotSupported;
+                                        log!(
+                                            &task.platform,
+                                            Debug,
+                                            "network",
+                                            "discovered-address-dropped",
+                                            chain = &task.network[chain_id].log_name,
+                                            reason,
+                                            peer_id,
+                                            addr = &a,
+                                            obtained_from = requestee_peer_id
+                                        );
+                                        task.metrics.discovery_addresses_dropped.inc(reason);
+                                        None
+                                    }
                                 }
-                                // Skipped for chains with a non-global bootnode, see
-                                // `Chain::keep_non_global_addresses`.
-                                if !task.network[chain_id].keep_non_global_addresses
-                                    && is_non_global_multiaddr(&a)
-                                {
-                                    let reason = DiscoveredAddressDropReason::NonGlobal;
+                                Err((error, addr)) => {
+                                    let reason = DiscoveredAddressDropReason::Invalid;
                                     log!(
                                         &task.platform,
                                         Debug,
@@ -3661,51 +3694,15 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                                         chain = &task.network[chain_id].log_name,
                                         reason,
                                         peer_id,
-                                        addr = &a,
+                                        error,
+                                        addr = hex::encode(&addr),
                                         obtained_from = requestee_peer_id
                                     );
                                     task.metrics.discovery_addresses_dropped.inc(reason);
-                                } else if platform::address_parse::multiaddr_to_address(&a)
-                                    .ok()
-                                    .map_or(false, |addr| {
-                                        task.platform.supports_connection_type((&addr).into())
-                                    })
-                                {
-                                    valid_addrs.push(a)
-                                } else {
-                                    let reason = DiscoveredAddressDropReason::NotSupported;
-                                    log!(
-                                        &task.platform,
-                                        Debug,
-                                        "network",
-                                        "discovered-address-dropped",
-                                        chain = &task.network[chain_id].log_name,
-                                        reason,
-                                        peer_id,
-                                        addr = &a,
-                                        obtained_from = requestee_peer_id
-                                    );
-                                    task.metrics.discovery_addresses_dropped.inc(reason);
+                                    None
                                 }
                             }
-                            Err((error, addr)) => {
-                                let reason = DiscoveredAddressDropReason::Invalid;
-                                log!(
-                                    &task.platform,
-                                    Debug,
-                                    "network",
-                                    "discovered-address-dropped",
-                                    chain = &task.network[chain_id].log_name,
-                                    reason,
-                                    peer_id,
-                                    error,
-                                    addr = hex::encode(&addr),
-                                    obtained_from = requestee_peer_id
-                                );
-                                task.metrics.discovery_addresses_dropped.inc(reason);
-                            }
-                        }
-                    }
+                        });
 
                     if !valid_addrs.is_empty() {
                         // Note that we must call this function before `insert_address`,
@@ -4586,6 +4583,24 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
     }
 }
 
+/// Maximum number of addresses of a peer discovered through Kademlia that are inserted in the
+/// address book. Nodes often announce many addresses, most of them unreachable.
+const MAX_DISCOVERED_ADDRESSES_PER_PEER: usize = 10;
+
+/// Passes each address of `addrs` to `check`, and returns the first `max` ones for which it
+/// returns `Some`. Addresses after these aren't checked.
+///
+/// The limit applies after the check, so that a peer whose first addresses are unusable (e.g.
+/// private, or of a transport the platform doesn't support) keeps its usable ones that come
+/// later in the list.
+fn first_usable_addresses<T>(
+    addrs: impl IntoIterator<Item = Vec<u8>>,
+    max: usize,
+    check: impl FnMut(Vec<u8>) -> Option<T>,
+) -> Vec<T> {
+    addrs.into_iter().filter_map(check).take(max).collect()
+}
+
 /// Returns `true` if a discovery response should reset the period between two discoveries of
 /// the chain back to its minimum.
 ///
@@ -4679,8 +4694,8 @@ fn pop_p2p_if_matches(
 mod tests {
     use super::{
         Role, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
-        dispatch_find_node_requests, is_non_global_multiaddr, pop_p2p_if_matches,
-        resets_discovery_period, service,
+        dispatch_find_node_requests, first_usable_addresses, is_non_global_multiaddr,
+        pop_p2p_if_matches, resets_discovery_period, service,
     };
     use core::time::Duration;
     use rand_chacha::rand_core::SeedableRng as _;
@@ -4800,6 +4815,25 @@ mod tests {
             })
             .unwrap();
         (network, chain_id)
+    }
+
+    #[test]
+    fn usable_addresses_after_unusable_ones_are_kept() {
+        let addrs = (0..30u8).map(|n| vec![n]).collect::<Vec<_>>();
+        let mut checked = Vec::new();
+        let kept = first_usable_addresses(addrs, 10, |a| {
+            checked.push(a[0]);
+            (a[0] >= 15).then_some(a[0])
+        });
+        assert_eq!(kept, (15..25).collect::<Vec<_>>());
+        assert_eq!(checked, (0..25).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn fewer_usable_addresses_than_max() {
+        let addrs = (0..5u8).map(|n| vec![n]).collect::<Vec<_>>();
+        let kept = first_usable_addresses(addrs, 10, |a| (a[0] % 2 == 0).then_some(a[0]));
+        assert_eq!(kept, [0, 2, 4]);
     }
 
     #[test]
