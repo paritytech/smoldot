@@ -1,28 +1,20 @@
 changes:
   - section: changed
     description: |
-      Peers whose connections fail before the handshake are now banned for 2
-      seconds, doubling with each consecutive failure up to 5 minutes, instead
-      of a flat 2 seconds. A finished handshake resets it, and failures don't
-      count while no connection works.
-  - section: changed
-    description: |
-      Addresses discovered through Kademlia that aren't reachable from the
-      public internet (loopback, private or link-local IPs, `localhost`,
-      `.local`, `.internal`) are now dropped, unless one of the chain's
-      bootnodes has such an address, as in local test networks. They are
-      counted under the new `non-global` reason of the discovered address
-      drop metric.
-  - section: changed
-    description: |
-      Peer discovery now restarts at its shortest period on a new peer only
-      while the outgoing slots aren't full, and its longest period goes from
-      2 to 10 minutes. On large networks discovery no longer runs every few
+      Peers that fail before the handshake are now banned for 2 seconds,
+      doubling per consecutive failure up to 5 minutes, instead of a flat 2
       seconds.
   - section: changed
     description: |
-      At most 10 addresses of each peer discovered through Kademlia are kept,
-      as before, but unusable ones (unsupported transport, non-global, wrong
-      peer ID, invalid) no longer count towards that limit, so usable
-      addresses further down the list are no longer lost.
+      Addresses discovered through Kademlia that aren't reachable from the
+      public internet (loopback, private IPs, `localhost`, ...) are now
+      dropped, unless one of the chain's bootnodes has such an address.
+  - section: changed
+    description: |
+      Peer discovery no longer runs every few seconds once the outgoing slots
+      are full, and its longest period goes from 2 to 10 minutes.
+  - section: changed
+    description: |
+      The limit of 10 addresses per discovered peer now only counts usable
+      addresses.
 fixes: [3414]
