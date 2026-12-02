@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      A subscribed statement topic is now covered by another replica while the
+      peer picked for the topic is banned. A replica with an open statement link
+      is kept ahead of one that needs a new link.
+fixes: [3470]

@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(skipped, vec![replacement.clone()]);
 
         // The mark of the unreachable peer ends, and the connected replacement keeps the topic.
-        topology.on_substream_opened(replacement.clone(), &Duration::ZERO);
+        topology.on_substream_opened(replacement.clone(), true, &Duration::ZERO);
         assert_eq!(
             topology.peers_for_topics(&[topic], |_| false),
             vec![replacement]
@@ -692,7 +692,7 @@ mod tests {
         );
 
         for seed in [12, 21] {
-            topology.on_substream_opened(peer(seed), &Duration::ZERO);
+            topology.on_substream_opened(peer(seed), true, &Duration::ZERO);
         }
         assert_eq!(
             BTreeSet::from_iter(topology.peers_for_topics(&topics, |_| false)),
@@ -760,7 +760,7 @@ mod tests {
         // One peer on `statement/3` is enough to drop it, and closing its substream keeps it out.
         topology.on_substream_opened(peer(30), true, &now);
         assert_eq!(topology.closest_known(&topic(1), 2), [peer(7), peer(12)]);
-        assert_eq!(topology.peers_for_topics(&[topic(1)]), [peer(7)]);
+        assert_eq!(topology.peers_for_topics(&[topic(1)], |_| false), [peer(7)]);
         assert_eq!(topology.statement_peers().count(), 28);
         topology.on_substream_closed(peer(15), &now);
         assert_eq!(topology.closest_known(&topic(1), 2), [peer(7), peer(12)]);
