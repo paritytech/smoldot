@@ -10,7 +10,6 @@ set -euo pipefail
 MARKER='<!-- prdoc-check -->'
 SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$SCRIPTS/../.." && pwd)"
-PRDOC="prdoc/pr_$PR_NUMBER.prdoc"
 WORK="$(mktemp -d)"
 
 errors=()
@@ -55,7 +54,7 @@ elif [ "$SKIP" != "true" ]; then
     # At least one prdoc is new in this PR. A `modified` one alone is an edit of an old entry.
     if ! grep -qE '^(added|renamed|copied) ' "$WORK/prdocs"; then
         missing=true
-        errors+=("This PR adds no \`prdoc/<name>.prdoc\` file.")
+        errors+=("The \`prdoc/<name>.prdoc\` changelog file is missing.")
     fi
 
     mkdir "$WORK/prdoc"
@@ -110,22 +109,8 @@ if [ ${#errors[@]} -eq 0 ]; then
     exit 0
 fi
 
-{
-    echo "$MARKER"
-    if [ "$release" = true ]; then
-        echo "### Release changelog out of date"
-    else
-        echo "### Changelog entry needed"
-        echo
-        echo "Changes to \`wasm-node/CHANGELOG.md\` are written at release time from \`prdoc/<name>.prdoc\` files added by each PR, so that PRs don't conflict on it. See [\`prdoc/README.md\`](https://github.com/$REPO/blob/main/prdoc/README.md)."
-    fi
-    echo
-    for e in "${errors[@]}"; do
-        echo "- $e"
-    done
-    echo
-    if [ "$missing" = true ]; then
-        url="$(python3 - "$ROOT/prdoc/.template.prdoc" <<'EOF'
+if [ "$missing" = true ]; then
+    url="$(python3 - "$ROOT/prdoc/.template.prdoc" <<'EOF'
 import os, sys, urllib.parse
 template = "".join(l for l in open(sys.argv[1]) if not l.startswith("#"))
 q = urllib.parse.urlencode({"filename": f"prdoc/pr_{os.environ['PR_NUMBER']}.prdoc", "value": template}, quote_via=urllib.parse.quote)
@@ -133,10 +118,31 @@ head_ref = urllib.parse.quote(os.environ["HEAD_REF"])
 print(f"https://github.com/{os.environ['HEAD_REPO']}/new/{head_ref}?{q}")
 EOF
 )"
-        echo "[Create \`$PRDOC\` from the template]($url), then edit the description. Any other name works too, for example the branch name."
-        echo
+fi
+
+{
+    echo "$MARKER"
+    if [ "$release" = true ]; then
+        echo "### Release changelog out of date"
+    else
+        echo "### Changelog entry needed"
     fi
-    [ "$release" = true ] || echo "If this PR has no user-visible change (refactor, tests, CI, docs), a maintainer can add the \`no-changelog\` label instead."
+    echo
+    if [ "$missing" = true ] && [ ${#errors[@]} -eq 1 ]; then
+        echo "${errors[0]} [Create one from the template]($url) and write what changes for users."
+    else
+        for e in "${errors[@]}"; do
+            echo "- $e"
+        done
+        if [ "$missing" = true ]; then
+            echo
+            echo "[Create a prdoc file from the template]($url)."
+        fi
+    fi
+    if [ "$release" != true ]; then
+        echo
+        echo "No user-visible change? A maintainer can add the \`no-changelog\` label instead. More in [\`prdoc/README.md\`](https://github.com/$REPO/blob/main/prdoc/README.md)."
+    fi
 } > "$WORK/comment.md"
 
 cat "$WORK/comment.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
