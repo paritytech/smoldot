@@ -247,7 +247,7 @@ pub struct ChainMetrics {
     /// Statements broadcast to no peer.
     pub statements_submit_not_sent: Counter,
     /// Sum, over [`ChainMetrics::statements_submitted`], of the peers each statement was
-    /// queued to. The protocol has no acknowledgement, so this does not mean the peers kept it.
+    /// queued to. The protocol has no acknowledgment, so this does not mean the peers kept it.
     pub statements_submit_recipients: Counter,
     /// Statements received from peers, before any filtering.
     pub statements_received: Counter,
