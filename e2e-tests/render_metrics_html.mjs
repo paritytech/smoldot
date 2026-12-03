@@ -314,6 +314,48 @@ for (const chain of chains) {
   });
 }
 
+// Bytes per protocol, both directions summed, one chart per chain. The four
+// protocols with the most bytes get their own line, the rest are summed in "other".
+for (const chain of chains) {
+  const name = "networkProtocolBytesTotal";
+  const rateOf = (protocols) => {
+    const parts = protocols.flatMap((p) =>
+      ["in", "out"].map((d) => rateSeries(chain, name, { protocol: p, direction: d })),
+    );
+    return parts[0].map((pt, i) => ({
+      t: pt.t,
+      v: parts.some((sr) => sr[i].v == null) ? null : parts.reduce((sum, sr) => sum + sr[i].v, 0),
+    }));
+  };
+  const total = (p) =>
+    (lastValue(chain, name, { protocol: p, direction: "in" }) ?? 0) +
+    (lastValue(chain, name, { protocol: p, direction: "out" }) ?? 0);
+  const active = labelValues(chain, name, "protocol")
+    .map((p) => ({ p, total: total(p) }))
+    .filter((x) => x.total > 0)
+    .sort((a, b) => b.total - a.total);
+  if (active.length === 0) continue;
+  const named = active.length > 5 ? active.slice(0, 4) : active;
+  const series = named.map((x, i) => ({ name: x.p, slot: i, points: rateOf([x.p]) }));
+  const rest = active.slice(named.length);
+  if (rest.length > 0) {
+    series.push({ name: "other", slot: 4, points: rateOf(rest.map((x) => x.p)) });
+  }
+  addChart({ group: chain, title: "Protocol traffic", unit: "B/s", zeroBase: true, series });
+}
+
+// Process-wide bytes read and written on all connections.
+addChart({
+  group: "network",
+  title: "Network throughput",
+  unit: "B/s",
+  zeroBase: true,
+  series: [
+    { name: "received", slot: 0, points: rateSeries(chains[0], "networkBytesReceivedTotal") },
+    { name: "sent", slot: 1, points: rateSeries(chains[0], "networkBytesSentTotal") },
+  ],
+});
+
 // Process-wide connection churn (identical in every chain's snapshot).
 addChart({
   group: "network",
@@ -358,6 +400,8 @@ for (const chain of chains) {
   tiles.push({ label: `${chain} peer bans`, value: bans, bad: bans > 0 });
   tiles.push({ label: `${chain} verify errors`, value: verifyErr, bad: verifyErr > 0 });
 }
+tiles.push({ label: "bytes received", value: lastValue(chains[0], "networkBytesReceivedTotal"), unit: "B" });
+tiles.push({ label: "bytes sent", value: lastValue(chains[0], "networkBytesSentTotal"), unit: "B" });
 
 // ------------------------------------------------------------------ rendering
 
@@ -384,6 +428,11 @@ function fmtVal(v, unit) {
     return v >= 1 ? `${v.toFixed(2)}s` : `${(v * 1000).toFixed(0)}ms`;
   }
   if (unit === "block") return Math.round(v).toLocaleString("en-US");
+  if (unit === "B" || unit === "B/s") {
+    const [div, suffix] =
+      Math.abs(v) >= 1e9 ? [1e9, "GB"] : Math.abs(v) >= 1e6 ? [1e6, "MB"] : Math.abs(v) >= 1e3 ? [1e3, "kB"] : [1, "B"];
+    return `${(v / div).toFixed(div === 1 ? 0 : 1)}${suffix}${unit === "B/s" ? "/s" : ""}`;
+  }
   if (Math.abs(v) >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
   if (Math.abs(v) >= 1e4) return `${(v / 1e3).toFixed(1)}k`;
   if (Number.isInteger(v)) return v.toLocaleString("en-US");
@@ -424,7 +473,7 @@ function renderChart(cfg) {
 
   let svg = "";
   for (const tv of yTicks) {
-    svg += `<line class="grid" x1="${M.l}" x2="${W - M.r}" y1="${y(tv)}" y2="${y(tv)}"/>`;
+    svg += `<line class="gridline" x1="${M.l}" x2="${W - M.r}" y1="${y(tv)}" y2="${y(tv)}"/>`;
     svg += `<text class="tick" x="${M.l - 6}" y="${y(tv) + 3}" text-anchor="end">${fmtVal(tv, cfg.unit)}</text>`;
   }
   const xTickCount = 5;
@@ -581,7 +630,7 @@ h2 { font-size: 15px; margin: 28px 0 10px; color: var(--ink2); text-transform: c
 .legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--ink2); margin: 2px 0 4px; }
 .legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 4px; }
 svg { width: 100%; height: auto; display: block; }
-.grid-line, .grid { stroke: var(--grid); stroke-width: 1; }
+.gridline { stroke: var(--grid); stroke-width: 1; }
 .axis { stroke: var(--axis); stroke-width: 1; }
 .tick, .endlbl { fill: var(--muted); font-size: 11px; font-family: inherit; }
 .endlbl { fill: var(--ink2); }
