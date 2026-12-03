@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-### Added
-
-- Rust users of `smoldot-light` can implement `PlatformRef::can_connect_now` to say that a connection type their platform supports can't be opened right now, for example while nothing is available to open WebRTC connections. Addresses of that type are kept and are not dialed until it returns `true` again. It defaults to `true`, so the behaviour is unchanged unless it is implemented.
-
 ## 3.9.0 - 2026-11-19
 
 ### Added
