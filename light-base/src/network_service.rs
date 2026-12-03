@@ -80,11 +80,13 @@ use smoldot::{
         service,
     },
 };
+use strum::VariantArray as _;
 
 pub use codec::{AffinityFilter, CallProofRequestConfig, Role};
 use service::SendTopicAffinityError;
 pub use service::{
-    ChainId, EncodedMerkleProof, PeerId, QueueNotificationError, SendBitswapMessageError,
+    ChainId, EncodedMerkleProof, NotificationsProtocolKind, PeerId, QueueNotificationError,
+    SendBitswapMessageError,
 };
 
 mod tasks;
@@ -936,8 +938,7 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
         rx.await.unwrap().into_iter()
     }
 
-    /// Returns the number of peers in [`NetworkServiceChain::peers_list`] and the number of
-    /// peers with an open statement substream.
+    /// Returns the number of peers of each notifications protocol.
     pub async fn peer_counts(&self) -> PeerCounts {
         let (tx, rx) = oneshot::channel();
         self.messages_tx
@@ -948,11 +949,15 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     }
 }
 
-/// See [`NetworkServiceChain::peer_counts`].
-#[derive(Debug, Clone, Copy)]
-pub struct PeerCounts {
-    pub num_peers: usize,
-    pub num_statement_peers: usize,
+/// Number of peers with an open outbound substream, per notifications protocol. See
+/// [`NetworkServiceChain::peer_counts`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCounts([u32; NotificationsProtocolKind::VARIANTS.len()]);
+
+impl PeerCounts {
+    pub fn get(&self, protocol: NotificationsProtocolKind) -> u32 {
+        self.0[protocol as usize]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2686,20 +2691,10 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 );
             }
             WakeUpReason::MessageForChain(chain_id, ToBackgroundChain::PeerCounts { result }) => {
-                let _ = result.send(PeerCounts {
-                    num_peers: task
-                        .network
-                        .gossip_connected_peers(
-                            chain_id,
-                            service::GossipKind::ConsensusTransactions,
-                        )
-                        .count(),
-                    num_statement_peers: task
-                        .network
-                        .gossip_connected_peers(chain_id, service::GossipKind::Statement)
-                        .collect::<BTreeSet<_>>()
-                        .len(),
-                });
+                let _ = result.send(PeerCounts(core::array::from_fn(|index| {
+                    let protocol = NotificationsProtocolKind::VARIANTS[index];
+                    u32::try_from(task.network.num_peers(chain_id, protocol)).unwrap_or(u32::MAX)
+                })));
             }
             WakeUpReason::ReopenSecondaries { chain_id, peer_id } => {
                 // Refused if the link is gone meanwhile.

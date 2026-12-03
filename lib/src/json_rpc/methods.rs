@@ -1224,13 +1224,19 @@ pub enum StatementEvent {
 #[serde(rename_all = "camelCase")]
 pub struct LifecycleState {
     pub phase: LifecyclePhase,
-    /// Number of peers currently connected on this chain.
-    pub num_peers: u32,
-    /// Number of peers with an open statement substream. Always 0 if the chain runs without
-    /// the statement protocol. Can be above `num_peers`, as peers connected only for statements
-    /// are not counted in `num_peers`.
-    pub num_statement_peers: u32,
+    pub peers: LifecyclePeers,
     pub health: LifecycleHealth,
+}
+
+/// Number of peers with an open substream, per notifications protocol. Statements count every
+/// version of the protocol, and are always 0 if the chain runs without the statement protocol.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecyclePeers {
+    pub block_announces: u32,
+    pub transactions: u32,
+    pub grandpa: u32,
+    pub statement: u32,
 }
 
 /// Bootstrap progress of a chain.
@@ -1673,17 +1679,23 @@ mod tests {
 
     #[test]
     fn lifecycle_state_serialization() {
-        use super::{LifecycleHealth, LifecyclePhase, LifecycleStallReason, LifecycleState};
+        use super::{
+            LifecycleHealth, LifecyclePeers, LifecyclePhase, LifecycleStallReason, LifecycleState,
+        };
 
         let connecting = LifecycleState {
             phase: LifecyclePhase::Connecting,
-            num_peers: 0,
-            num_statement_peers: 0,
+            peers: LifecyclePeers {
+                block_announces: 0,
+                transactions: 0,
+                grandpa: 0,
+                statement: 0,
+            },
             health: LifecycleHealth::Ok,
         };
         assert_eq!(
             serde_json::to_string(&connecting).unwrap(),
-            r#"{"phase":{"kind":"connecting"},"numPeers":0,"numStatementPeers":0,"health":{"kind":"ok"}}"#
+            r#"{"phase":{"kind":"connecting"},"peers":{"blockAnnounces":0,"transactions":0,"grandpa":0,"statement":0},"health":{"kind":"ok"}}"#
         );
 
         let syncing = LifecycleState {
@@ -1691,8 +1703,12 @@ mod tests {
                 at: 1200,
                 target: 29400,
             },
-            num_peers: 7,
-            num_statement_peers: 2,
+            peers: LifecyclePeers {
+                block_announces: 7,
+                transactions: 6,
+                grandpa: 5,
+                statement: 9,
+            },
             health: LifecycleHealth::Stalled {
                 reason: LifecycleStallReason::NoProgress,
             },
@@ -1700,7 +1716,7 @@ mod tests {
         let json = serde_json::to_string(&syncing).unwrap();
         assert_eq!(
             json,
-            r#"{"phase":{"kind":"syncing","at":1200,"target":29400},"numPeers":7,"numStatementPeers":2,"health":{"kind":"stalled","reason":"noProgress"}}"#
+            r#"{"phase":{"kind":"syncing","at":1200,"target":29400},"peers":{"blockAnnounces":7,"transactions":6,"grandpa":5,"statement":9},"health":{"kind":"stalled","reason":"noProgress"}}"#
         );
         assert_eq!(
             serde_json::from_str::<LifecycleState>(&json).unwrap(),

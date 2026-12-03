@@ -17,7 +17,7 @@
 
 // Statement-store submission test body — runs on either host via the ctx
 // abstraction. Submits a pre-signed statement and asserts smoldot accepts it
-// as new, then checks `numStatementPeers` in the lifecycle state and the
+// as new, then checks `peers.statement` in the lifecycle state and the
 // statement submit metrics. Gossip to the collators happens asynchronously after the body
 // returns; the runner awaits `ctx.cleanup()` (→ `client.terminate()`), which
 // keeps smoldot alive long enough for that propagation — the Rust side
@@ -96,14 +96,14 @@ async function checkStatementPeers(rpc, report, chain) {
       if (msg.method !== "lifecycle_unstable_followEvent") return undefined;
       if (msg.params?.subscription !== subId) return undefined;
       last = msg.params.result;
-      return last.numStatementPeers > 0 ? last : undefined;
+      return last.peers.statement > 0 ? last : undefined;
     },
     Date.now() + 30_000,
   );
   report(
     "lifecycle reports statement peers",
     found !== undefined,
-    `numPeers=${last?.numPeers} numStatementPeers=${last?.numStatementPeers}`,
+    `peers=${JSON.stringify(last?.peers)}`,
   );
   await rpc.sendRpcAndWait(chain, "lifecycle_unstable_unfollow", [subId], 30_000);
 }

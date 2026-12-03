@@ -97,11 +97,7 @@ pub enum Health {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LifecycleState {
     pub phase: Phase,
-    /// Number of peers currently connected on this chain.
-    pub num_peers: u32,
-    /// Number of peers with an open statement substream. Always 0 if the chain runs without
-    /// the statement protocol.
-    pub num_statement_peers: u32,
+    pub peers: network_service::PeerCounts,
     pub health: Health,
 }
 
@@ -109,8 +105,7 @@ impl Default for LifecycleState {
     fn default() -> Self {
         LifecycleState {
             phase: Phase::Connecting,
-            num_peers: 0,
-            num_statement_peers: 0,
+            peers: network_service::PeerCounts::default(),
             health: Health::Ok,
         }
     }
@@ -183,12 +178,12 @@ pub(crate) fn start<TPlat: PlatformRef>(
         }
     });
 
-    // Drives `LifecycleState::num_peers`, `LifecycleState::num_statement_peers` and
-    // `LifecycleState::health` by polling the network service. Polling (rather than
-    // subscribing to network events) keeps this task from ever slowing down the networking. The
-    // poll is frequent during the first minutes after a subscriber appears, where an embedder is
-    // most likely to display the state, and relaxed afterwards or once the chain is running with
-    // peers. Nothing is polled while the state has no subscriber.
+    // Drives `LifecycleState::peers` and `LifecycleState::health` by polling the network service.
+    // Polling (rather than subscribing to network events) keeps this task from ever slowing down
+    // the networking. The poll is frequent during the first minutes after a subscriber appears,
+    // where an embedder is most likely to display the state, and relaxed afterwards or once the
+    // chain is running with block announces peers. Nothing is polled while the state has no
+    // subscriber.
     platform.spawn_task("lifecycle-watchdog".into(), {
         let lifecycle_service = Arc::downgrade(&lifecycle_service);
         let network_service_chain = Arc::downgrade(network_service_chain);
@@ -218,17 +213,14 @@ pub(crate) fn start<TPlat: PlatformRef>(
                     continue;
                 }
 
-                let (num_peers, num_statement_peers) = {
+                let peers = {
                     let Some(network_service_chain) = network_service_chain.upgrade() else {
                         return;
                     };
-                    let counts = network_service_chain.peer_counts().await;
-                    (
-                        u32::try_from(counts.num_peers).unwrap_or(u32::MAX),
-                        u32::try_from(counts.num_statement_peers).unwrap_or(u32::MAX),
-                    )
+                    network_service_chain.peer_counts().await
                 };
-                let has_peers = num_peers > 0;
+                let has_peers =
+                    peers.get(network_service::NotificationsProtocolKind::BlockAnnounces) > 0;
                 let Some(lifecycle_service) = lifecycle_service.upgrade() else {
                     return;
                 };
@@ -256,8 +248,7 @@ pub(crate) fn start<TPlat: PlatformRef>(
 
                 lifecycle_service
                     .update(|s| {
-                        s.num_peers = num_peers;
-                        s.num_statement_peers = num_statement_peers;
+                        s.peers = peers;
                         s.health = health;
                     })
                     .await;
@@ -394,12 +385,22 @@ mod tests {
     fn first_next_returns_current_state() {
         block_on(async {
             let svc = LifecycleService::new();
-            svc.update(|s| s.num_peers = 3).await;
+            svc.update(|s| {
+                s.health = Health::Stalled {
+                    reason: StallReason::NoPeers,
+                }
+            })
+            .await;
 
             let mut sub = svc.subscribe();
             let state = sub.next().await.unwrap();
 
-            assert_eq!(state.num_peers, 3);
+            assert_eq!(
+                state.health,
+                Health::Stalled {
+                    reason: StallReason::NoPeers
+                }
+            );
             assert_eq!(state.phase, Phase::Connecting);
             assert!(poll_once(sub.next()).await.is_none());
         });
@@ -430,7 +431,7 @@ mod tests {
             let mut sub = svc.subscribe();
             sub.next().await.unwrap();
 
-            svc.update(|s| s.num_peers = 0).await;
+            svc.update(|s| s.health = Health::Ok).await;
 
             assert!(poll_once(sub.next()).await.is_none());
         });
@@ -445,13 +446,28 @@ mod tests {
             fast.next().await.unwrap();
             slow.next().await.unwrap();
 
-            svc.update(|s| s.num_peers = 3).await;
-            assert_eq!(fast.next().await.unwrap().num_peers, 3);
+            svc.update(|s| {
+                s.health = Health::Stalled {
+                    reason: StallReason::NoPeers,
+                }
+            })
+            .await;
+            assert_eq!(
+                fast.next().await.unwrap().health,
+                Health::Stalled {
+                    reason: StallReason::NoPeers
+                }
+            );
             svc.update(|s| s.phase = Phase::Ready).await;
             assert_eq!(fast.next().await.unwrap().phase, Phase::Ready);
 
             let seen_by_slow = slow.next().await.unwrap();
-            assert_eq!(seen_by_slow.num_peers, 3);
+            assert_eq!(
+                seen_by_slow.health,
+                Health::Stalled {
+                    reason: StallReason::NoPeers
+                }
+            );
             assert_eq!(seen_by_slow.phase, Phase::Ready);
             assert!(poll_once(slow.next()).await.is_none());
         });
