@@ -1,0 +1,8 @@
+changes:
+  - section: changed
+    description: |
+      A peer whose call proof misses an entry is now banned for 10 seconds
+      instead of with a high-severity ban, since smoldot can read data the full
+      node did not read when it built the proof. A call proof that fails to
+      decode or verify still gives a high-severity ban.
+related: [3448]
