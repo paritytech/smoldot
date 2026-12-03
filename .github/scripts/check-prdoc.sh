@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Checks the prdoc of a PR without checking out the PR's code, then creates,
-# updates or deletes the PR comment that explains how to fix a failure.
+# Checks the prdoc of a PR without checking out the PR's code. With COMMENT=true, it also
+# creates, updates or deletes the PR comment that explains how to fix a failure, and exits
+# with 0 when the check fails: the failure is reported by check-prdoc.yml.
 #
-# Env: GH_TOKEN, REPO, PR_NUMBER, HEAD_REPO, HEAD_REF, HEAD_SHA, SKIP (true|false)
+# Env: GH_TOKEN, REPO, PR_NUMBER, HEAD_REPO, HEAD_REF, HEAD_SHA, SKIP (true|false),
+# COMMENT (true|false)
 set -euo pipefail
 
 MARKER='<!-- prdoc-check -->'
@@ -92,10 +94,11 @@ for e in "${errors[@]}"; do
     echo "::error::${e%%$'\n'*}"
 done
 
-if ! existing="$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
+existing=""
+if [ "$COMMENT" = true ] && ! existing="$(gh api --paginate "repos/$REPO/issues/$PR_NUMBER/comments" \
     --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .id")"; then
     echo "::warning::Could not list the PR comments, the PR comment is not updated."
-    [ ${#errors[@]} -eq 0 ] && exit 0 || exit 1
+    exit 0
 fi
 existing="${existing%%$'\n'*}"
 
@@ -138,11 +141,12 @@ EOF
 
 cat "$WORK/comment.md" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
 
-if [ -n "$existing" ]; then
+if [ "$COMMENT" != true ]; then
+    exit 1
+elif [ -n "$existing" ]; then
     gh api -X PATCH "repos/$REPO/issues/comments/$existing" -F "body=@$WORK/comment.md" > /dev/null \
         || echo "::warning::Could not update the PR comment."
 else
     gh api -X POST "repos/$REPO/issues/$PR_NUMBER/comments" -F "body=@$WORK/comment.md" > /dev/null \
         || echo "::warning::Could not post the PR comment."
 fi
-exit 1
