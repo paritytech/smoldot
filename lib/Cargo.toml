@@ -59,7 +59,6 @@ num-traits = { version = "0.2.19", default-features = false }
 poly1305 = { version = "0.8.0", default-features = false }
 rand = { version = "0.8.6", default-features = false, features = ["alloc"] }
 rand_chacha = { version = "0.3.1", default-features = false }
-ruzstd = { version = "0.9.1", default-features = false }
 schnorrkel = { version = "0.11.2", default-features = false, features = ["preaudit_deprecated", "alloc"] }
 serde = { version = "1.0.183", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.104", default-features = false, features = ["alloc", "raw_value"] }
@@ -73,6 +72,7 @@ twox-hash = { version = "2.0.0", default-features = false, features = ["xxhash64
 wasmi = { version = "0.40.0", default-features = false }
 x25519-dalek = { version = "2.0.0-rc.3", default-features = false, features = ["alloc", "precomputed-tables", "static_secrets", "zeroize"] }
 zeroize = { version = "1.7.0", default-features = false, features = ["alloc"] }
+zrip = { version = "0.8.31", default-features = false, features = ["alloc"] }
 
 # `std` feature
 # Add here the crates that cannot function without the help of the operating system or environment.
