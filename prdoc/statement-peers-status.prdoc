@@ -1,0 +1,14 @@
+changes:
+  - section: changed
+    description: |
+      `lifecycle_unstable_followEvent` now reports a `peers` object with the
+      number of peers for each notifications protocol (`blockAnnounces`,
+      `transactions`, `grandpa`, `statement`) in place of `numPeers`. The old
+      `numPeers` value is `peers.blockAnnounces`.
+  - section: added
+    description: |
+      `sudo_unstable_metrics` now reports `statementsSubmittedTotal` (with
+      outcome `sent` or `notSent`), `statementSubmitRecipientsTotal` and
+      `statementsReceivedTotal`.
+fixes: []
+related: []

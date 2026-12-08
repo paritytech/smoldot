@@ -4059,30 +4059,66 @@ where
     ) -> impl Iterator<Item = &PeerId> {
         assert!(self.chains.contains(chain_id.0));
 
-        gossip_kind_anchor_protocols(chain_id.0, kind).flat_map(move |protocol| {
-            self.notification_substreams_by_peer_id
-                .range(
-                    (
-                        protocol,
-                        PeerIndex(usize::MIN),
-                        SubstreamDirection::Out,
-                        NotificationsSubstreamState::MIN,
-                        SubstreamId::MIN,
-                    )
-                        ..=(
-                            protocol,
-                            PeerIndex(usize::MAX),
-                            SubstreamDirection::Out,
-                            NotificationsSubstreamState::MAX,
-                            SubstreamId::MAX,
-                        ),
+        gossip_kind_anchor_protocols(chain_id.0, kind)
+            .flat_map(move |protocol| self.open_outbound_substream_peers(protocol))
+            .map(|peer_index| &self.peers[peer_index.0])
+    }
+
+    /// Returns the number of peers with an open outbound substream of the given protocol, any
+    /// version of it for statements.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the [`ChainId`] is invalid.
+    ///
+    pub fn num_peers(&self, chain_id: ChainId, protocol: NotificationsProtocolKind) -> usize {
+        assert!(self.chains.contains(chain_id.0));
+
+        let chain_index = chain_id.0;
+        let protocols: &[NotificationsProtocol] = match protocol {
+            NotificationsProtocolKind::BlockAnnounces => {
+                &[NotificationsProtocol::BlockAnnounces { chain_index }]
+            }
+            NotificationsProtocolKind::Transactions => {
+                &[NotificationsProtocol::Transactions { chain_index }]
+            }
+            NotificationsProtocolKind::Grandpa => &[NotificationsProtocol::Grandpa { chain_index }],
+            NotificationsProtocolKind::Statement => &statement_protocols(chain_index),
+        };
+
+        protocols
+            .iter()
+            .flat_map(|protocol| self.open_outbound_substream_peers(*protocol))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    fn open_outbound_substream_peers(
+        &self,
+        protocol: NotificationsProtocol,
+    ) -> impl Iterator<Item = PeerIndex> {
+        self.notification_substreams_by_peer_id
+            .range(
+                (
+                    protocol,
+                    PeerIndex(usize::MIN),
+                    SubstreamDirection::Out,
+                    NotificationsSubstreamState::MIN,
+                    SubstreamId::MIN,
                 )
-                .filter(move |(_, _, d, s, _)| {
-                    *d == SubstreamDirection::Out
-                        && matches!(*s, NotificationsSubstreamState::Open { .. })
-                })
-                .map(|(_, peer_index, _, _, _)| &self.peers[peer_index.0])
-        })
+                    ..=(
+                        protocol,
+                        PeerIndex(usize::MAX),
+                        SubstreamDirection::Out,
+                        NotificationsSubstreamState::MAX,
+                        SubstreamId::MAX,
+                    ),
+            )
+            .filter(|(_, _, d, s, _)| {
+                *d == SubstreamDirection::Out
+                    && matches!(*s, NotificationsSubstreamState::Open { .. })
+            })
+            .map(|(_, peer_index, _, _, _)| *peer_index)
     }
 
     /// Returns `true` if a gossip link of the given kind is open with the given peer.
@@ -5761,6 +5797,15 @@ pub enum GossipKind {
 impl GossipKind {
     const MIN: Self = Self::VARIANTS[0];
     const MAX: Self = Self::VARIANTS[Self::VARIANTS.len() - 1];
+}
+
+/// Notifications protocol of a chain, without its version. See [`ChainNetwork::num_peers`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::VariantArray)]
+pub enum NotificationsProtocolKind {
+    BlockAnnounces,
+    Transactions,
+    Grandpa,
+    Statement,
 }
 
 /// Notifications protocols of a consensus and transactions link of the given chain.
