@@ -22,6 +22,7 @@
 - A gossip peer that closes its statement substream, while keeping block announces open, is no longer counted as a statement peer, so submitted statements are not sent to it. ([#3461](https://github.com/paritytech/smoldot/pull/3461); fixes [#3460](https://github.com/paritytech/smoldot/issues/3460))
 - When a chain is added several times, the statement topic filter covers the subscriptions of all its handles. ([#3462](https://github.com/paritytech/smoldot/pull/3462); fixes [#3447](https://github.com/paritytech/smoldot/issues/3447))
 - A GrandPa commit counts only the pre-commits on its target or on a known descendant of it towards the 2/3 threshold. Before, votes on unknown blocks counted too. A commit without enough confirmed votes stays pending until more blocks are known. ([#3472](https://github.com/paritytech/smoldot/pull/3472))
+- Adding a chain with the statement store now works when an earlier `addChain` call added the same chain without it. The statement protocol used to stay off, so subscriptions received nothing and a submitted statement reached no peer. ([#3489](https://github.com/paritytech/smoldot/pull/3489); fixes [#3476](https://github.com/paritytech/smoldot/issues/3476))
 
 ## 3.9.0 - 2026-11-19
 
