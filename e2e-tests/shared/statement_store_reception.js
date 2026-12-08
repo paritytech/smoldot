@@ -152,6 +152,14 @@ export default async function statementStoreReception(ctx) {
     `other first=${firstOtherMs}ms count=${countOther}`;
   report("reception: stmt_A received exactly once, stmt_B never, no stray statements", ok, detail);
 
+  const { metrics } = await rpc.sendRpcAndWait(para, "sudo_unstable_metrics", [], 30_000);
+  const received = metrics.find((m) => m.name === "statementsReceivedTotal")?.entries[0].value;
+  report(
+    "statementsReceivedTotal counts the received statements",
+    received >= countA && received >= 1,
+    `received=${received} countA=${countA}`,
+  );
+
   // `true` for an active subscription, `false` for one already gone or never issued.
   const unsubscribe = (id) => rpc.sendRpcAndWait(para, "statement_unsubscribeStatement", [id]);
   const unsubAnswers = [

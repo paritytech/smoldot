@@ -621,7 +621,20 @@ fn lifecycle_state_to_json_rpc(
             }
             lifecycle_service::Phase::Ready => methods::LifecyclePhase::Ready,
         },
-        num_peers: state.num_peers,
+        peers: methods::LifecyclePeers {
+            block_announces: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::BlockAnnounces),
+            transactions: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::Transactions),
+            grandpa: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::Grandpa),
+            statement: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::Statement),
+        },
         health: match state.health {
             lifecycle_service::Health::Ok => methods::LifecycleHealth::Ok,
             lifecycle_service::Health::Stalled { reason } => methods::LifecycleHealth::Stalled {
