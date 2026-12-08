@@ -2,6 +2,7 @@ changes:
   - section: fixed
     description: |
       A statement subscriber that reads slowly no longer stalls the whole
-      networking of the light client. Once it reads again, the light client
-      asks its peers to send the missed statements again.
+      networking of the light client. Its statement subscriptions end with an
+      error notification, and the peers send the matching statements again
+      once it subscribes again.
 fixes: [3323]

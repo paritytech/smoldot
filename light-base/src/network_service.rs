@@ -520,10 +520,11 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     /// it holds, then `None`.
     ///
     /// When `None` is yielded and the [`NetworkService`] is still alive, call
-    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`. The peers
-    /// then send again every statement that matches the topic affinity, the ones that the old
-    /// `Receiver` yielded included. A peer on the first version of the statement protocol reads
-    /// no topic affinity and sends nothing again.
+    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`. The
+    /// statements that arrived in between are missed. The peers send every statement that
+    /// matches the topic affinity again after a call to
+    /// [`NetworkServiceChain::update_topic_affinity`]. A peer on the first version of the
+    /// statement protocol reads no topic affinity and sends nothing again.
     pub async fn subscribe_statements(&self) -> async_channel::Receiver<StatementEvent> {
         let (tx, rx) = async_channel::bounded(128);
 
@@ -1972,10 +1973,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 ToBackgroundChain::SubscribeStatements { sender },
             ) => {
                 task.statement_event_senders.push((chain_id, sender));
-
-                // A subscriber that registers again missed statements. A peer that gets the
-                // filter that it already holds sends every matching statement again.
-                send_affinity_filter(&mut task, chain_id);
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -2550,8 +2547,23 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     task.next_peer_steering = Some(Box::pin(task.platform.sleep(Duration::ZERO)));
                 }
 
-                task.current_affinity_filter.insert(chain_id, filter);
-                send_affinity_filter(&mut task, chain_id);
+                task.current_affinity_filter
+                    .insert(chain_id, filter.clone());
+                if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
+                    let mut to_remove = Vec::new();
+                    for peer_id in peers.iter() {
+                        if let Err(
+                            SendTopicAffinityError::NoConnection
+                            | SendTopicAffinityError::ProtocolV1,
+                        ) = task.network.send_topic_affinity(peer_id, chain_id, &filter)
+                        {
+                            to_remove.push(peer_id.clone());
+                        }
+                    }
+                    for peer_id in &to_remove {
+                        peers.remove(peer_id);
+                    }
+                }
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -4546,22 +4558,6 @@ fn pop_p2p_if_matches(
         }
         _ => true,
     }
-}
-
-/// Sends the affinity filter of the chain to every peer that reads one.
-fn send_affinity_filter<TPlat: PlatformRef>(task: &mut BackgroundTask<TPlat>, chain_id: ChainId) {
-    let Some(filter) = task.current_affinity_filter.get(&chain_id) else {
-        return;
-    };
-    let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) else {
-        return;
-    };
-    peers.retain(|peer_id| {
-        !matches!(
-            task.network.send_topic_affinity(peer_id, chain_id, filter),
-            Err(SendTopicAffinityError::NoConnection | SendTopicAffinityError::ProtocolV1)
-        )
-    });
 }
 
 /// Sends a statement event to the subscribers of the chain, and returns the number of

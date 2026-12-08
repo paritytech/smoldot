@@ -814,6 +814,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
             NotifyNewHeadsRuntimeSubscriptions(Option<[u8; 32]>),
             NetworkStatementsReceived(Vec<([u8; 32], codec::Statement)>),
             MustSubscribeStatementEvents,
+            StatementEventsClosed,
             StatementAffinityUpdate,
         }
 
@@ -929,7 +930,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
                     }) => WakeUpReason::NetworkStatementsReceived(statements),
                     Err(_) => {
                         me.statement_events_rx = None;
-                        WakeUpReason::MustSubscribeStatementEvents
+                        WakeUpReason::StatementEventsClosed
                     }
                 }
             })
@@ -983,10 +984,22 @@ pub(super) async fn run<TPlat: PlatformRef>(
 
             WakeUpReason::MustSubscribeStatementEvents => {
                 debug_assert!(me.statement_events_rx.is_none());
-                // After a closed receiver the peers send every matching statement again. A
-                // subscription drops the ones that it delivered, as far back as
-                // `max_seen_statements` reaches.
                 me.statement_events_rx = Some(me.network_service.subscribe_statements().await);
+            }
+
+            WakeUpReason::StatementEventsClosed => {
+                // The subscriptions missed statements, and the peers send them again only
+                // after a topic affinity update. Ending the subscriptions leaves that update to
+                // the client, which subscribes again at the pace at which it reads.
+                for subscription in me.statement_subscriptions.clear() {
+                    let _ = me
+                        .responses_tx
+                        .send(super::statement::subscription_closed_notification(
+                            &subscription,
+                        ))
+                        .await;
+                }
+                me.schedule_statement_affinity_update();
             }
 
             WakeUpReason::NetworkStatementsReceived(mut statements) => {
