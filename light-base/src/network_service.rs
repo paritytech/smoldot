@@ -523,8 +523,8 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`. The
     /// statements that arrived in between are missed. The peers send every statement that
     /// matches the topic affinity again after a call to
-    /// [`NetworkServiceChain::update_topic_affinity`]. A peer on the first version of the
-    /// statement protocol reads no topic affinity and sends nothing again.
+    /// [`NetworkServiceChain::update_topic_affinity`] with `replay`. A peer on the first version
+    /// of the statement protocol reads no topic affinity and sends nothing again.
     pub async fn subscribe_statements(&self) -> async_channel::Receiver<StatementEvent> {
         let (tx, rx) = async_channel::bounded(128);
 
@@ -871,11 +871,21 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     ///
     /// The topics stay in the node: the peers close to them are picked among the known peers,
     /// and only the filter goes on the wire.
-    pub async fn update_topic_affinity(&self, subscriber: usize, affinity: TopicAffinity) {
+    ///
+    /// A peer answers a changed filter with the statements that the previous filter did not
+    /// match. With `replay`, the filter goes out twice, and a peer answers a repeated filter
+    /// with every statement that the filter matches.
+    pub async fn update_topic_affinity(
+        &self,
+        subscriber: usize,
+        affinity: TopicAffinity,
+        replay: bool,
+    ) {
         self.messages_tx
             .send(ToBackgroundChain::UpdateTopicAffinity {
                 subscriber,
                 affinity,
+                replay,
             })
             .await
             .unwrap();
@@ -1212,6 +1222,7 @@ enum ToBackgroundChain {
     UpdateTopicAffinity {
         subscriber: usize,
         affinity: TopicAffinity,
+        replay: bool,
     },
     Discover {
         list: vec::IntoIter<(PeerId, vec::IntoIter<Multiaddr>)>,
@@ -2528,6 +2539,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 ToBackgroundChain::UpdateTopicAffinity {
                     subscriber,
                     affinity,
+                    replay,
                 },
             ) => {
                 let Some(peering) = &mut task.network[chain_id].statement_peering else {
@@ -2552,10 +2564,15 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
                     let mut to_remove = Vec::new();
                     for peer_id in peers.iter() {
+                        let mut result =
+                            task.network.send_topic_affinity(peer_id, chain_id, &filter);
+                        if replay && result.is_ok() {
+                            result = task.network.send_topic_affinity(peer_id, chain_id, &filter);
+                        }
                         if let Err(
                             SendTopicAffinityError::NoConnection
                             | SendTopicAffinityError::ProtocolV1,
-                        ) = task.network.send_topic_affinity(peer_id, chain_id, &filter)
+                        ) = result
                         {
                             to_remove.push(peer_id.clone());
                         }
