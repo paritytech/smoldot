@@ -209,6 +209,12 @@ where
         self.desired.contains(peer)
     }
 
+    /// Whether `peer` is needed for the cover. A random slot does not count: its peer is often
+    /// connected already, and would take a topic from a cover peer that is still being dialed.
+    pub fn is_covering(&self, peer: &PeerId) -> bool {
+        self.is_desired(peer) && !self.random.contains(peer)
+    }
+
     // === Reconciliation ===
 
     /// Needed peers outside the reserved set and without a ban.
@@ -407,6 +413,8 @@ mod tests {
         let random = steering.random.clone();
         assert_eq!(random.len(), RANDOM_SLOTS);
         assert!(!random.contains(&peer(1)));
+        assert!(steering.is_covering(&peer(1)));
+        assert!(!steering.is_covering(&random[0]));
         assert_eq!(steering.peers_to_reserve().len(), 1 + RANDOM_SLOTS);
 
         // The slot stays with its peer across refreshes, and a closed link frees it.
