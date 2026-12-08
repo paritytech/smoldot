@@ -1793,7 +1793,7 @@ where
                             // chain's Kad protocol name. The response is consumed internally
                             // (no `Event::RequestResult` is emitted for Identify).
                             // `statement_capable_peers` is populated the same way from the
-                            // statement/3 protocol name, for chains that use statements.
+                            // statement/3 protocol name.
                             if let Ok(payload) = response {
                                 if let Ok(decoded) = codec::decode_identify_response(&payload) {
                                     let advertised: Vec<&str> = decoded.protocols.collect();
@@ -1809,18 +1809,19 @@ where
                                                 .insert((chain_index, peer_index));
                                         }
 
-                                        if chain.enable_statement_protocol {
-                                            let statement_name = codec::encode_protocol_name_string(
-                                                codec::ProtocolName::Statement {
-                                                    genesis_hash: chain.genesis_hash,
-                                                    fork_id: chain.fork_id.as_deref(),
-                                                    version: codec::StatementProtocolVersion::V3,
-                                                },
-                                            );
-                                            if advertised.iter().any(|p| *p == statement_name) {
-                                                self.statement_capable_peers
-                                                    .insert((chain_index, peer_index));
-                                            }
+                                        // Recorded even while the chain has the protocol off,
+                                        // as Identify is sent once per peer and
+                                        // `enable_statement_protocol` can come later.
+                                        let statement_name = codec::encode_protocol_name_string(
+                                            codec::ProtocolName::Statement {
+                                                genesis_hash: chain.genesis_hash,
+                                                fork_id: chain.fork_id.as_deref(),
+                                                version: codec::StatementProtocolVersion::V3,
+                                            },
+                                        );
+                                        if advertised.iter().any(|p| *p == statement_name) {
+                                            self.statement_capable_peers
+                                                .insert((chain_index, peer_index));
                                         }
                                     }
                                 }
@@ -4025,7 +4026,6 @@ where
     /// Returns the list of peers known to support the statement/3 protocol of the given chain,
     /// as determined by their Identify protocol response.
     ///
-    /// Always empty if [`ChainConfig::enable_statement_protocol`] is `false` for this chain.
     /// The same limits as [`ChainNetwork::kademlia_capable_peers`] apply: Identify is sent at
     /// most once per peer, so peers that connected before the chain was added are missing.
     ///
@@ -4531,6 +4531,30 @@ where
         // Panic on an invalid chain even though its data isn't needed.
         assert!(self.chains.contains(chain_id.0));
         self.reopen_secondaries(chain_id.0, peer_index)
+    }
+
+    /// Turns on the Statement Store networking protocol of a chain added with
+    /// [`ChainConfig::enable_statement_protocol`] set to `false`, and opens the statement
+    /// substream of every open [`GossipKind::ConsensusTransactions`] link. Has no effect if the
+    /// protocol is already on.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the [`ChainId`] is invalid.
+    ///
+    pub fn enable_statement_protocol(&mut self, chain_id: ChainId) {
+        if core::mem::replace(&mut self.chains[chain_id.0].enable_statement_protocol, true) {
+            return;
+        }
+
+        let peers = self
+            .gossip_connected_peers(chain_id, GossipKind::ConsensusTransactions)
+            .cloned()
+            .collect::<Vec<_>>();
+        for peer_id in peers {
+            // A link whose connection is shutting down is skipped.
+            let _ = self.gossip_reopen_secondaries(chain_id, &peer_id);
+        }
     }
 
     /// Implementation of [`ChainNetwork::gossip_reopen_secondaries`] by chain and peer index.
