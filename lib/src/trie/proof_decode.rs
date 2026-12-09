@@ -1495,7 +1495,7 @@ pub enum Error {
     UnusedProofEntry,
     /// The same entry has been found multiple times in the proof.
     DuplicateProofEntry,
-    /// The proof expands to more trie nodes than its length in bytes.
+    /// The proof expands to more trie nodes than the number of input items.
     TooManyEntries,
 }
 
