@@ -368,23 +368,7 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
                     next_discovery_when: self.platform.now(),
                     metrics: config.metrics,
                     statement_peering: config.statement_protocol.map(|affinity_config| {
-                        let seed = || {
-                            let mut seed = [0; 32];
-                            self.platform.fill_random_bytes(&mut seed);
-                            seed
-                        };
-                        StatementPeering {
-                            topology: peers_topology::PeersTopology::new(peers_topology::Config {
-                                randomness_seed: seed(),
-                                replication_factor: STATEMENT_REPLICATION_FACTOR,
-                            }),
-                            steering: peer_steering::PeerSteering::new(peer_steering::Config {
-                                randomness_seed: seed(),
-                            }),
-                            affinity_config,
-                            affinities: HashMap::with_capacity_and_hasher(1, Default::default()),
-                            topics: Vec::new(),
-                        }
+                        new_statement_peering(&self.platform, affinity_config)
                     }),
                 },
             };
@@ -863,6 +847,18 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
             .fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Turns on the statement protocol of the chain. Has no effect, and the configuration is
+    /// dropped, if the protocol is already on.
+    ///
+    /// Several users share the chain, and the one that started it may have left
+    /// [`ConfigChain::statement_protocol`] empty.
+    pub async fn enable_statement_protocol(&self, config: TopicAffinityConfig) {
+        self.messages_tx
+            .send(ToBackgroundChain::EnableStatementProtocol { config })
+            .await
+            .unwrap();
+    }
+
     /// Updates the topic affinity filter sent to the statement peers, and the topics that the
     /// statement links must cover.
     ///
@@ -1219,6 +1215,9 @@ enum ToBackgroundChain {
         statement: Vec<u8>,
         result: oneshot::Sender<BroadcastStatementResult>,
     },
+    EnableStatementProtocol {
+        config: TopicAffinityConfig,
+    },
     UpdateTopicAffinity {
         subscriber: usize,
         affinity: TopicAffinity,
@@ -1451,6 +1450,29 @@ struct StatementPeering<TInstant> {
     /// Topics of the subscriptions, the ones the links must cover. See
     /// [`NetworkServiceChain::update_topic_affinity`].
     topics: Vec<[u8; 32]>,
+}
+
+fn new_statement_peering<TPlat: PlatformRef>(
+    platform: &TPlat,
+    affinity_config: TopicAffinityConfig,
+) -> StatementPeering<TPlat::Instant> {
+    let seed = || {
+        let mut seed = [0; 32];
+        platform.fill_random_bytes(&mut seed);
+        seed
+    };
+    StatementPeering {
+        topology: peers_topology::PeersTopology::new(peers_topology::Config {
+            randomness_seed: seed(),
+            replication_factor: STATEMENT_REPLICATION_FACTOR,
+        }),
+        steering: peer_steering::PeerSteering::new(peer_steering::Config {
+            randomness_seed: seed(),
+        }),
+        affinity_config,
+        affinities: HashMap::with_capacity_and_hasher(1, Default::default()),
+        topics: Vec::new(),
+    }
 }
 
 struct Chain<TPlat: PlatformRef> {
@@ -2533,6 +2555,16 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 );
 
                 let _ = result.send(broadcast);
+            }
+            WakeUpReason::MessageForChain(
+                chain_id,
+                ToBackgroundChain::EnableStatementProtocol { config },
+            ) => {
+                if task.network[chain_id].statement_peering.is_none() {
+                    task.network[chain_id].statement_peering =
+                        Some(new_statement_peering(&task.platform, config));
+                    task.network.enable_statement_protocol(chain_id);
+                }
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -4100,10 +4132,16 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     }
                     peering.topology.evict(&now);
 
-                    let cover = peering.topology.peers_for_topics(&peering.topics);
+                    let has_topics = !peering.topics.is_empty();
+                    let cover = peering.topology.peers_for_topics(
+                        &peering.topics,
+                        |peer| peering.steering.is_banned(peer, &now),
+                        |peer| peering.steering.is_covering(peer),
+                    );
                     peering.steering.update_peers_needing_connections(
                         cover,
                         peering.topology.statement_peers(),
+                        has_topics,
                         &now,
                     );
                     let release = peering.steering.peers_to_release();
@@ -4120,7 +4158,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                             (peer_id, addresses)
                         })
                         .collect::<Vec<_>>();
-                    let has_topics = !peering.topics.is_empty();
 
                     let mut closed = Vec::new();
                     for peer_id in release {

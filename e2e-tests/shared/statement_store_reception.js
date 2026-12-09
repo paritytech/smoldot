@@ -45,6 +45,19 @@ export default async function statementStoreReception(ctx) {
   const relay = await rpc.addChain({ chainSpec: files.RELAY_CHAIN_SPEC });
   report("addChain relay", true);
 
+  // A handle without the statement store starts the services of the parachain and finds a
+  // peer. The handle added after it must still receive statements.
+  const paraPlain = await rpc.addChain({
+    chainSpec: files.PARA_CHAIN_SPEC,
+    potentialRelayChains: [relay],
+  });
+  const peeredDeadline = Date.now() + 120_000;
+  while ((await rpc.sendRpcAndWait(paraPlain, "system_health")).peers === 0) {
+    if (Date.now() >= peeredDeadline) throw new Error("the plain parachain handle found no peer");
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  report("addChain parachain without statementStore, peered", true);
+
   const para = await rpc.addChain({
     chainSpec: files.PARA_CHAIN_SPEC,
     statementStore: {},
