@@ -395,6 +395,10 @@ where
                 break;
             }
 
+            if entries.len() >= proof_as_ref.len() {
+                return Err(Error::TooManyEntries);
+            }
+
             // Add an entry for this node in the final list of entries.
             entries.push(Entry {
                 parent_entry_index: visited_entries_stack.last().map(|entry| {
@@ -1491,6 +1495,8 @@ pub enum Error {
     UnusedProofEntry,
     /// The same entry has been found multiple times in the proof.
     DuplicateProofEntry,
+    /// The proof expands to more trie nodes than its length in bytes.
+    TooManyEntries,
 }
 
 pub struct EntryKeyIter<'a, T> {
