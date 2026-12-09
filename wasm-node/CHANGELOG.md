@@ -2,9 +2,65 @@
 
 ## Unreleased
 
+## 3.10.0 - 2026-12-08
+
+### Added
+
+- `sudo_unstable_metrics` now reports `statementsSubmittedTotal` (with outcome `sent` or `notSent`), `statementSubmitRecipientsTotal` and `statementsReceivedTotal`. ([#3493](https://github.com/paritytech/smoldot/pull/3493))
+
+### Changed
+
+- A submitted statement goes to the connected statement peers that are among the 20 closest known peers of one of its topics, instead of to every statement peer. Other statement peers are added when fewer than five take it. ([#3458](https://github.com/paritytech/smoldot/pull/3458); fixes [#3380](https://github.com/paritytech/smoldot/issues/3380))
+- The statement protocol now uses statement/3 first, then falls back to statement/2 and statement/1. Only peers on statement/3 are taken as replicas of a topic when picking the peers that receive a submitted statement. ([#3474](https://github.com/paritytech/smoldot/pull/3474))
+- A statement without topics is now rejected. Submitting one answers invalid with the reason noTopics, and one received from a peer reaches no subscription. Full nodes reject such statements since polkadot-sdk#13904. ([#3475](https://github.com/paritytech/smoldot/pull/3475))
+- Once a chain is synced, smoldot moves its gossip slots away from the chain spec bootnodes, one slot every 30 seconds, to other known peers. A freed bootnode can't take a slot of that chain again for 5 minutes. Before, the bootnodes kept the slots they got at start, so they reached their limit of light peers under load. ([#3480](https://github.com/paritytech/smoldot/pull/3480); fixes [#3471](https://github.com/paritytech/smoldot/issues/3471))
+- `lifecycle_unstable_followEvent` now reports a `peers` object with the number of peers for each notifications protocol (`blockAnnounces`, `transactions`, `grandpa`, `statement`) in place of `numPeers`. The old `numPeers` value is `peers.blockAnnounces`. ([#3493](https://github.com/paritytech/smoldot/pull/3493))
+
+### Fixed
+
+- `ext_storage_clear_prefix` now ignores a prefix that starts with `:child_storage:`, as Substrate does. Before, such a call deleted the root entry of a child trie from the main trie while the child trie kept its content. ([#3456](https://github.com/paritytech/smoldot/pull/3456))
+- A gossip peer that closes its statement substream, while keeping block announces open, is no longer counted as a statement peer, so submitted statements are not sent to it. ([#3461](https://github.com/paritytech/smoldot/pull/3461); fixes [#3460](https://github.com/paritytech/smoldot/issues/3460))
+- When a chain is added several times, the statement topic filter covers the subscriptions of all its handles. ([#3462](https://github.com/paritytech/smoldot/pull/3462); fixes [#3447](https://github.com/paritytech/smoldot/issues/3447))
+- A GrandPa commit counts only the pre-commits on its target or on a known descendant of it towards the 2/3 threshold. Before, votes on unknown blocks counted too. A commit without enough confirmed votes stays pending until more blocks are known. ([#3472](https://github.com/paritytech/smoldot/pull/3472))
+- Adding a chain with the statement store now works when an earlier `addChain` call added the same chain without it. The statement protocol used to stay off, so subscriptions received nothing and a submitted statement reached no peer. ([#3489](https://github.com/paritytech/smoldot/pull/3489); fixes [#3476](https://github.com/paritytech/smoldot/issues/3476))
+
+## 3.9.0 - 2026-11-19
+
+### Added
+
+- Keep track of the known peers closest to each statement topic. ([#3400](https://github.com/paritytech/smoldot/pull/3400); fixes [#3377](https://github.com/paritytech/smoldot/issues/3377))
+- Statement subscriptions connect to the peers closest to the subscribed topics. ([#3404](https://github.com/paritytech/smoldot/pull/3404); fixes [#3379](https://github.com/paritytech/smoldot/issues/3379))
+
+### Changed
+
+- `state_subscribeStorage` notifies only keys whose value changed. ([#3442](https://github.com/paritytech/smoldot/pull/3442); fixes [#3413](https://github.com/paritytech/smoldot/issues/3413))
+
+### Fixed
+
+- `clear_prefix` / `storage_kill` host functions also remove keys written earlier in the same call. ([#3402](https://github.com/paritytech/smoldot/pull/3402); fixes [#3374](https://github.com/paritytech/smoldot/issues/3374))
+- Runtime calls that write to a child trie no longer fail or get peers banned. ([#3395](https://github.com/paritytech/smoldot/pull/3395))
+
+## 3.8.0 - 2026-11-05
+
 ### Added
 
 - Add `AddChainOptions.maxPendingTransactions`: the maximum number of transactions submitted through the JSON-RPC API that a chain holds at the same time, from their submission until they are finalized or dropped. It defaults to 64, so the behaviour is unchanged unless it is set. Rust users of `smoldot-light` set the same limit through `AddChainConfig::max_pending_transactions`. ([#3394](https://github.com/paritytech/smoldot/pull/3394); fixes [#3393](https://github.com/paritytech/smoldot/issues/3393))
+- Add the `runtimeCodeDownloadsTotal` metric to `sudo_unstable_metrics`: the number of times the runtime code (`:code`) has been downloaded. `runtimeCacheHitsTotal` now also counts runtimes found again by the Merkle value of `:code`. ([#3403](https://github.com/paritytech/smoldot/pull/3403))
+
+### Fixed
+
+- Legacy JSON-RPC runtime calls (`state_call`, `state_getRuntimeVersion`, ...) no longer download the full runtime code at every new block when the runtime has not changed. The Merkle value of `:code` is fetched first, and the code is downloaded only if no known runtime matches. ([#3403](https://github.com/paritytech/smoldot/pull/3403); fixes [#3396](https://github.com/paritytech/smoldot/issues/3396))
+- A parachain restarted with a saved database no longer downloads its runtime code again when the runtime has not changed. ([#3416](https://github.com/paritytech/smoldot/pull/3416); fixes [#3204](https://github.com/paritytech/smoldot/issues/3204))
+- Fix a decompression bomb where a crafted zstd-compressed runtime could bypass the decompressed size limit (RUSTSEC-2026-0344). ([#3410](https://github.com/paritytech/smoldot/pull/3410); fixes [#3405](https://github.com/paritytech/smoldot/issues/3405))
+- Fix a memory leak of about 2 MiB of heap per second for a busy client: the execution loop left a promise reaction behind at every wait. ([#3406](https://github.com/paritytech/smoldot/pull/3406))
+- Keep at most one JavaScript timer pending per client. Superseded timers kept firing, so their number and the CPU spent on them grew for as long as the client ran. ([#3409](https://github.com/paritytech/smoldot/pull/3409))
+- A WebRTC substream cancelled by the remote before smoldot accepted it no longer panics smoldot. ([#3407](https://github.com/paritytech/smoldot/pull/3407))
+- `Client.terminate()` no longer risks ending the NodeJS process with an uncaught exception when smoldot runs in a worker (`ClientOptions.portToWorker`), which could happen before the application had finished shutting down, for example before it had saved its database. The worker can still send a JSON-RPC response after it has shut down, and such a response arriving once `terminate()` has removed the chains is now ignored. ([#3438](https://github.com/paritytech/smoldot/pull/3438))
+- A `chainHead_v1_storage` call now gives back, once it ends, every operation slot it took: one for each item it started. It gave back one, so each call of several items took slots from the `chainHead_v1_follow` subscription for good. After 31 calls of two items, a subscription was down to its last slot: it ran one operation at a time, a call of several items started only its first item, and any other operation started meanwhile got `limitReached`. ([#3437](https://github.com/paritytech/smoldot/pull/3437))
+- `state_getKeysPaged` no longer skips or repeats keys between pages. The keys are now sorted before the `startKey` and `count` parameters are applied. Before, they were in the order in which the storage proofs were traversed, so a page did not always contain the keys that follow `startKey`. ([#3444](https://github.com/paritytech/smoldot/pull/3444); fixes [#3443](https://github.com/paritytech/smoldot/issues/3443))
+- A notifications handshake whose length prefix is invalid or exceeds the limit no longer panics smoldot, the substream fails to open instead. ([#3446](https://github.com/paritytech/smoldot/pull/3446))
+- WebRTC substreams now process `FIN`, `FIN_ACK` and `RESET_STREAM` in every state, and no longer hold a `FIN` back behind the bytes a large notification still expects. An open, closing or refused notifications substream previously never answered the remote's `FIN`, so its data channel stayed open until the remote reset it, and full nodes waited 10 seconds per close. ([#3418](https://github.com/paritytech/smoldot/pull/3418); mitigates [#3412](https://github.com/paritytech/smoldot/issues/3412))
+- A transactions, GrandPa or statement substream refused or closed by a full node while the block announces substream stays open is reopened once at once, whenever the full node opens its own side of the substream, and otherwise at most every 200 milliseconds, instead of in a tight loop. A protocol the full node answers it doesn't have is not asked again for as long as the block announces substream stays open. ([#3418](https://github.com/paritytech/smoldot/pull/3418); mitigates [#3412](https://github.com/paritytech/smoldot/issues/3412))
 
 ## 3.7.0 - 2026-10-07
 

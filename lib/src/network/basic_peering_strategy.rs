@@ -79,7 +79,7 @@ pub struct BasicPeeringStrategy<TChainId, TInstant> {
     /// > **Note**: In principle this field is completely unnecessary. In practice, however, we
     /// >           can't use `BTreeMap::range` with `TChainId`s because we don't know the minimum
     /// >           and maximum values of a `TChainId`. In order to bypass this problem,
-    /// >           `TChainId`s are instead refered to as a `usize`.
+    /// >           `TChainId`s are instead referred to as a `usize`.
     chains: slab::Slab<TChainId>,
 
     /// Contains all the keys of [`BasicPeeringStrategy::chains`] indexed differently.
@@ -103,6 +103,14 @@ enum PeerChainState<TInstant> {
     Assignable,
     Banned { expires: TInstant },
     Slot,
+}
+
+/// Returns `true` if at least one address is known for the given peer.
+fn has_address(addresses: &BTreeMap<(usize, Vec<u8>), u32>, peer_id_index: usize) -> bool {
+    addresses
+        .range((peer_id_index, Vec::new())..(peer_id_index + 1, Vec::new()))
+        .next()
+        .is_some()
 }
 
 /// Configuration passed to [`BasicPeeringStrategy::new`].
@@ -204,6 +212,19 @@ where
         peer_id: PeerId,
         max_peers_per_chain: usize,
     ) -> InsertChainPeerResult {
+        self.insert_chain_peer_filtered(chain, peer_id, max_peers_per_chain, |_| true)
+    }
+
+    /// Same as [`BasicPeeringStrategy::insert_chain_peer`], but only peers for which `can_remove`
+    /// returns `true` can be removed to make room. If there is no such peer, the limit is
+    /// exceeded.
+    pub fn insert_chain_peer_filtered(
+        &mut self,
+        chain: TChainId,
+        peer_id: PeerId,
+        max_peers_per_chain: usize,
+        mut can_remove: impl FnMut(&PeerId) -> bool,
+    ) -> InsertChainPeerResult {
         let peer_id_index = self.get_or_insert_peer_index(&peer_id);
         let chain_index = self.get_or_insert_chain_index(&chain);
 
@@ -224,6 +245,7 @@ where
                         (chain_index, PeerChainState::Assignable, usize::MIN)
                             ..(chain_index, PeerChainState::Slot, usize::MIN),
                     )
+                    .filter(|(_, _, peer_index)| can_remove(&self.peer_ids[*peer_index]))
                     .choose(&mut self.randomness)
                     .map(|(_, _, peer_index)| *peer_index)
             } else {
@@ -445,18 +467,14 @@ where
         )
     }
 
-    /// Chooses a [`PeerId`] that is known to belong to the given chain, that is not banned, and
-    /// that doesn't have a slot assigned to it.
+    /// Chooses a [`PeerId`] that is known to belong to the given chain, that is not banned, that
+    /// doesn't have a slot assigned to it, and that has at least one address.
     ///
     /// A `TInstant` must be provided in order to determine whether past bans have expired.
     ///
     /// If multiple peers can be assigned a slot, the one returned is chosen randomly. Calling
     /// this function multiple times might return different peers.
     /// For this reason, this function requires `&mut self`.
-    ///
-    /// Note that this function might return a peer for which no address is present. While this is
-    /// often not desirable, it is preferable to keep the API simple and straight-forward rather
-    /// than try to be smart about function behaviours.
     pub fn pick_assignable_peer(
         &mut self,
         chain: &TChainId,
@@ -490,7 +508,10 @@ where
                         usize::MAX,
                     ),
             )
-            .filter(|(_, _, peer_id_index)| filter_fn(&self.peer_ids[*peer_id_index]))
+            .filter(|(_, _, peer_id_index)| {
+                has_address(&self.addresses, *peer_id_index)
+                    && filter_fn(&self.peer_ids[*peer_id_index])
+            })
             .choose(&mut self.randomness)
         {
             return AssignablePeer::Assignable(&self.peer_ids[*peer_id_index]);
@@ -508,8 +529,10 @@ where
                 )),
                 ops::Bound::Excluded((chain_index, PeerChainState::Slot, usize::MIN)),
             ))
-            .filter(|(_, _, peer_id_index)| filter_fn(&self.peer_ids[*peer_id_index]))
-            .next()
+            .find(|(_, _, peer_id_index)| {
+                has_address(&self.addresses, *peer_id_index)
+                    && filter_fn(&self.peer_ids[*peer_id_index])
+            })
         {
             let PeerChainState::Banned { expires } = state else {
                 unreachable!()
@@ -650,6 +673,22 @@ where
             peer_id_index,
             when_unban,
         }
+    }
+
+    /// Returns `true` if the given peer is banned on the given chain and the ban hasn't expired
+    /// at `now`.
+    pub fn is_banned(&self, chain: &TChainId, peer_id: &PeerId, now: &TInstant) -> bool {
+        let (Some(&peer_id_index), Some(&chain_index)) = (
+            self.peer_ids_indices.get(peer_id),
+            self.chains_indices.get(chain),
+        ) else {
+            return false;
+        };
+
+        matches!(
+            self.peers_chains.get(&(peer_id_index, chain_index)),
+            Some(PeerChainState::Banned { expires }) if expires > now
+        )
     }
 
     /// Picks an address from the list with zero connections, and sets the number of connections
@@ -831,7 +870,7 @@ pub enum DecreaseAddressConnectionsError {
 
 /// See [`BasicPeeringStrategy::pick_assignable_peer`].
 pub enum AssignablePeer<'a, TInstant> {
-    /// An assignal peer was found. Note that the peer wasn't assigned yet.
+    /// An assignable peer was found. Note that the peer wasn't assigned yet.
     Assignable(&'a PeerId),
     /// No peer was found as all known un-assigned peers are currently in the "banned" state.
     AllPeersBanned {
@@ -1042,6 +1081,51 @@ mod tests {
     }
 
     #[test]
+    fn insert_chain_peer_filtered_keeps_protected_peers() {
+        let mut bps = BasicPeeringStrategy::<u32, Duration>::new(Config {
+            randomness_seed: [0; 32],
+            peers_capacity: 0,
+            chains_capacity: 0,
+        });
+
+        let protected = PeerId::from_public_key(&PublicKey::Ed25519([1; 32]));
+        bps.insert_chain_peer(0, protected.clone(), 1);
+        bps.unassign_slot_and_ban(&0, &protected, Duration::from_secs(10));
+
+        for n in 2..20 {
+            let peer_id = PeerId::from_public_key(&PublicKey::Ed25519([n; 32]));
+            let result = bps.insert_chain_peer_filtered(0, peer_id, 1, |p| *p != protected);
+            assert!(!matches!(
+                result,
+                InsertChainPeerResult::Inserted { peer_removed: Some(ref p) } if *p == protected
+            ));
+        }
+
+        assert!(bps.is_banned(&0, &protected, &Duration::ZERO));
+    }
+
+    #[test]
+    fn is_banned_until_expiry() {
+        let mut bps = BasicPeeringStrategy::<u32, Duration>::new(Config {
+            randomness_seed: [0; 32],
+            peers_capacity: 0,
+            chains_capacity: 0,
+        });
+
+        let peer_id = PeerId::from_public_key(&PublicKey::Ed25519([1; 32]));
+        assert!(!bps.is_banned(&0, &peer_id, &Duration::ZERO));
+
+        bps.insert_chain_peer(0, peer_id.clone(), usize::MAX);
+        bps.assign_slot(&0, &peer_id);
+        assert!(!bps.is_banned(&0, &peer_id, &Duration::ZERO));
+
+        bps.unassign_slot_and_ban(&0, &peer_id, Duration::from_secs(10));
+        assert!(bps.is_banned(&0, &peer_id, &Duration::from_secs(9)));
+        assert!(!bps.is_banned(&0, &peer_id, &Duration::from_secs(10)));
+        assert!(!bps.is_banned(&1, &peer_id, &Duration::from_secs(9)));
+    }
+
+    #[test]
     fn pick_assignable_peer_filtered_restricts_to_subset() {
         let mut bps = BasicPeeringStrategy::<u32, Duration>::new(Config {
             randomness_seed: [0; 32],
@@ -1056,6 +1140,7 @@ mod tests {
                 bps.insert_chain_peer(0, p.clone(), usize::MAX),
                 InsertChainPeerResult::Inserted { peer_removed: None }
             ));
+            bps.insert_address(p, Vec::new(), usize::MAX);
         }
 
         // Filtering to the bootnode only ever yields the bootnode, regardless of randomness.
@@ -1075,6 +1160,34 @@ mod tests {
         assert!(matches!(
             bps.pick_assignable_peer(&0, &Duration::ZERO),
             AssignablePeer::Assignable(_)
+        ));
+    }
+
+    #[test]
+    fn pick_assignable_peer_skips_peers_without_address() {
+        let mut bps = BasicPeeringStrategy::<u32, Duration>::new(Config {
+            randomness_seed: [0; 32],
+            peers_capacity: 0,
+            chains_capacity: 0,
+        });
+
+        let peer_id = PeerId::from_public_key(&PublicKey::Ed25519([1; 32]));
+        bps.insert_chain_peer(0, peer_id.clone(), usize::MAX);
+        assert!(matches!(
+            bps.pick_assignable_peer(&0, &Duration::ZERO),
+            AssignablePeer::NoPeer
+        ));
+
+        bps.insert_address(&peer_id, Vec::new(), usize::MAX);
+        assert!(matches!(
+            bps.pick_assignable_peer(&0, &Duration::ZERO),
+            AssignablePeer::Assignable(p) if *p == peer_id
+        ));
+
+        bps.unassign_slot_and_ban(&0, &peer_id, Duration::from_secs(10));
+        assert!(matches!(
+            bps.pick_assignable_peer(&0, &Duration::ZERO),
+            AssignablePeer::AllPeersBanned { .. }
         ));
     }
 

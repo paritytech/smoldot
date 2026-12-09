@@ -20,9 +20,9 @@
 
 use super::{
     ChainConfig, ChainId, ChainNetwork, CloseGossipError, Config, ConnectionId, Event, GossipKind,
-    NotificationsOutErr, OpenGossipError, PeerId, QueueNotificationError, RemoveChainError,
-    SendTopicAffinityError, SingleStreamConnectionTask, SingleStreamHandshakeKind, established,
-    peer_id,
+    GrandpaState, NotificationsOutErr, OpenGossipError, PeerId, QueueNotificationError,
+    RemoveChainError, SendTopicAffinityError, SingleStreamConnectionTask,
+    SingleStreamHandshakeKind, established, peer_id,
 };
 use crate::libp2p::{connection::noise::NoiseKey, read_write::ReadWrite};
 use crate::network::codec::{self, Role};
@@ -92,6 +92,7 @@ fn make_node(
     remote_noise_key: &NoiseKey,
     seed: [u8; 32],
     enable_statement_protocol: bool,
+    grandpa: bool,
 ) -> Node {
     let mut network = ChainNetwork::<(), (), Duration>::new(Config {
         connections_capacity: 1,
@@ -106,7 +107,11 @@ fn make_node(
             genesis_hash: [1; 32],
             fork_id: None,
             block_number_bytes: 4,
-            grandpa_protocol_config: None,
+            grandpa_protocol_config: grandpa.then_some(GrandpaState {
+                round_number: 1,
+                set_id: 0,
+                commit_finalized_height: 0,
+            }),
             allow_inbound_block_requests: false,
             best_hash: [1; 32],
             best_number: 0,
@@ -151,8 +156,16 @@ impl Harness {
                 &bob_key,
                 [7; 32],
                 alice_statement_protocol,
+                false,
             ),
-            bob: make_node(false, &bob_key, &alice_key, [9; 32], bob_statement_protocol),
+            bob: make_node(
+                false,
+                &bob_key,
+                &alice_key,
+                [9; 32],
+                bob_statement_protocol,
+                false,
+            ),
             a2b: Vec::new(),
             b2a: Vec::new(),
             now: Duration::ZERO,
@@ -173,7 +186,7 @@ impl Harness {
         }
     }
 
-    /// Delivers all pending coordinator->connection messages for the given side.
+    /// Delivers all pending coordinator-to-connection messages for the given side.
     fn deliver_coord_to_conn(&mut self, side: Side) -> bool {
         let now = self.now;
         let node = self.node(side);
@@ -187,7 +200,7 @@ impl Harness {
         progress
     }
 
-    /// Pulls all connection->coordinator messages for the given side and injects them into its
+    /// Pulls all connection-to-coordinator messages for the given side and injects them into its
     /// coordinator. Does not call `next_event`.
     fn drain_conn_to_coord(&mut self, side: Side) -> bool {
         let node = self.node(side);
@@ -390,6 +403,53 @@ fn statement_substream_follows_block_announces() {
     assert_count!(events, Alice, StatementProtocolDisconnected, 0);
 }
 
+/// Enabling the statement protocol on a running chain opens the statement substream of the
+/// gossip link that is already open.
+#[test]
+fn enabling_statement_protocol_opens_substream_on_open_link() {
+    let mut harness = Harness::connected(false, true);
+    let bob = harness.alice.remote.clone();
+    let chain_id = harness.alice.chain_id;
+
+    let events = harness.open_gossip_link();
+    assert_count!(events, Alice, StatementProtocolConnected, 0);
+
+    harness.alice.network.enable_statement_protocol(chain_id);
+    let events = harness.pump();
+    assert_count!(events, Alice, StatementProtocolConnected, 1);
+    assert!(
+        harness
+            .alice
+            .network
+            .gossip_is_connected(chain_id, &bob, GossipKind::Statement)
+    );
+}
+
+/// Enabling the statement protocol on a chain that already has it leaves the open statement
+/// substream alone.
+#[test]
+fn enabling_statement_protocol_twice_keeps_substream() {
+    let mut harness = Harness::connected(true, true);
+    let bob = harness.alice.remote.clone();
+    let chain_id = harness.alice.chain_id;
+
+    let events = harness.open_gossip_link();
+    assert_count!(events, Alice, StatementProtocolConnected, 1);
+
+    harness.alice.network.enable_statement_protocol(chain_id);
+    let events = harness.pump();
+    assert_count!(events, Alice, StatementProtocolConnected, 0);
+    assert_count!(events, Alice, StatementProtocolDisconnected, 0);
+    assert_count!(events, Bob, StatementProtocolConnected, 0);
+    assert_count!(events, Bob, StatementProtocolDisconnected, 0);
+    assert!(
+        harness
+            .alice
+            .network
+            .gossip_is_connected(chain_id, &bob, GossipKind::Statement)
+    );
+}
+
 /// Losing the connection on one side ends that side's gossip link with one event. The other
 /// side is never told, the way a dropped socket looks from the outside.
 #[test]
@@ -427,7 +487,7 @@ fn statement_link_opens_without_block_announces() {
         events,
         Side::Alice,
         Event::StatementProtocolConnected {
-            version: codec::StatementProtocolVersion::V2,
+            version: codec::StatementProtocolVersion::V3,
             ..
         },
         1
@@ -638,6 +698,7 @@ fn statement_link_refused_by_unsupported_protocol() {
         events,
         Side::Alice,
         Event::StatementProtocolOpenFailed {
+            version: codec::StatementProtocolVersion::V1,
             error: NotificationsOutErr::Substream(
                 established::NotificationsOutErr::ProtocolNotAvailable
             ),
@@ -974,6 +1035,52 @@ fn removing_desire_from_all_chains_keeps_statement_link() {
     assert_eq!(harness.alice.network.opened_gossip_undesired().count(), 0);
 }
 
+/// Removing the desire for a statement link on a peer with a block announces link keeps the
+/// statement substream open, and it closes with the block announces link from then on.
+#[test]
+fn removing_desire_hands_statement_substream_back_to_block_announces() {
+    let mut harness = Harness::connected(true, true);
+    let bob = harness.alice.remote.clone();
+    let chain_id = harness.alice.chain_id;
+
+    harness.open_gossip_link();
+    harness
+        .alice
+        .network
+        .gossip_insert_desired(chain_id, bob.clone(), GossipKind::Statement);
+    harness
+        .alice
+        .network
+        .gossip_remove_desired(chain_id, &bob, GossipKind::Statement);
+    assert!(
+        !harness
+            .alice
+            .network
+            .opened_gossip_undesired()
+            .any(|(_, _, k)| k == GossipKind::Statement)
+    );
+    assert!(
+        harness
+            .alice
+            .network
+            .gossip_is_connected(chain_id, &bob, GossipKind::Statement)
+    );
+
+    harness
+        .alice
+        .network
+        .gossip_close(chain_id, &bob, GossipKind::ConsensusTransactions)
+        .unwrap();
+    assert!(
+        !harness
+            .alice
+            .network
+            .gossip_is_connected(chain_id, &bob, GossipKind::Statement)
+    );
+    let events = harness.pump();
+    assert_count!(events, Alice, StatementProtocolDisconnected, 0);
+}
+
 /// Removing a chain refuses while a statement link is open, and forgets a pending one. Closing
 /// a pending link yields no event.
 #[test]
@@ -1169,4 +1276,482 @@ fn block_announces_link_anchors_desired_statement_link() {
             .network
             .gossip_is_connected(chain_id, &bob, GossipKind::Statement)
     );
+}
+
+/// How Bob answers a transactions substream in [`secondary_substream_exchange`].
+#[derive(Clone, Copy)]
+enum SecondaryReply {
+    /// Close it before the handshake, like a full node without a slot for the light client.
+    Refuse,
+    Accept,
+    /// Accept it with a handshake over Alice's 32-byte limit for secondaries.
+    OversizedHandshake,
+}
+
+/// Alice is a light client (`ChainNetwork`) with GrandPa enabled that opens a gossip link with
+/// Bob. Bob is a bare libp2p node that accepts the block announces substream, answers the
+/// transactions substreams with `replies`, in order, refusing past the end, and doesn't have
+/// the GrandPa protocol. If `reopen_on_event` is set, Alice calls `gossip_reopen_secondaries`
+/// on every [`Event::GossipSecondaryClosed`]. If `bob_opens_after_refusal` is set, Bob opens
+/// his own transactions substream to Alice right after his first refusal, as a full node does
+/// once it reserves the light client.
+///
+/// Returns how many transactions substreams Bob saw, how many times Alice asked for the GrandPa
+/// protocol, the error of each [`Event::GossipSecondaryClosed`] Alice got, and Alice.
+fn secondary_substream_exchange(
+    replies: &[SecondaryReply],
+    reopen_on_event: bool,
+    bob_opens_after_refusal: bool,
+) -> SecondaryExchange {
+    let (exchange, _) = secondary_substream_exchange_with_statement(
+        replies,
+        None,
+        reopen_on_event,
+        bob_opens_after_refusal,
+    );
+    exchange
+}
+
+type SecondaryExchange = (usize, usize, Vec<Option<NotificationsOutErr>>, Node);
+
+/// The statement versions that Alice asked for, in order, and the version of each
+/// [`Event::StatementProtocolConnected`] she got.
+struct StatementExchange {
+    asked: Vec<codec::StatementProtocolVersion>,
+    connected: Vec<codec::StatementProtocolVersion>,
+}
+
+/// [`secondary_substream_exchange`] where Alice speaks the statement protocol if
+/// `bob_statement` is set. Bob then has that one version of it and accepts its substreams
+/// where the replies, in order, say so, refusing the others.
+fn secondary_substream_exchange_with_statement(
+    replies: &[SecondaryReply],
+    bob_statement: Option<(codec::StatementProtocolVersion, &[SecondaryReply])>,
+    reopen_on_event: bool,
+    bob_opens_after_refusal: bool,
+) -> (SecondaryExchange, StatementExchange) {
+    use crate::libp2p::collection;
+    use alloc::collections::BTreeMap;
+
+    let alice_key = NoiseKey::new(&[1; 32], &[2; 32]);
+    let bob_key = NoiseKey::new(&[3; 32], &[4; 32]);
+    let mut alice = make_node(
+        true,
+        &alice_key,
+        &bob_key,
+        [7; 32],
+        bob_statement.is_some(),
+        true,
+    );
+    let bob_peer_id = alice.remote.clone();
+
+    let mut bob_network = collection::Network::<(), Duration>::new(collection::Config {
+        randomness_seed: [9; 32],
+        capacity: 1,
+        max_inbound_substreams: 64,
+        max_protocol_name_len: 256,
+        handshake_timeout: Duration::from_secs(10),
+        ping_protocol: "/ipfs/ping/1.0.0".to_string(),
+    });
+    let (bob_conn_id, bob_task) = bob_network.insert_single_stream(
+        Duration::ZERO,
+        SingleStreamHandshakeKind::MultistreamSelectNoiseYamux {
+            is_initiator: false,
+            noise_key: &bob_key,
+        },
+        16,
+        (),
+    );
+    let mut bob_task = Some(bob_task);
+
+    let block_announces_name =
+        codec::encode_protocol_name_string(codec::ProtocolName::BlockAnnounces {
+            genesis_hash: [1; 32],
+            fork_id: None,
+        });
+    let transactions_name = codec::encode_protocol_name_string(codec::ProtocolName::Transactions {
+        genesis_hash: [1; 32],
+        fork_id: None,
+    });
+    let grandpa_name = codec::encode_protocol_name_string(codec::ProtocolName::Grandpa {
+        genesis_hash: [1; 32],
+        fork_id: None,
+    });
+    let statement_version = |protocol_name: &str| match codec::decode_protocol_name(protocol_name) {
+        Ok(codec::ProtocolName::Statement { version, .. }) => Some(version),
+        _ => None,
+    };
+    let bob_handshake = codec::encode_block_announces_handshake(
+        codec::BlockAnnouncesHandshakeRef {
+            role: Role::Full,
+            best_number: 0,
+            best_hash: &[1; 32],
+            genesis_hash: &[1; 32],
+        },
+        4,
+    )
+    .fold(Vec::new(), |mut acc, chunk| {
+        acc.extend_from_slice(chunk.as_ref());
+        acc
+    });
+
+    fn read_write(
+        task: &mut SingleStreamConnectionTask<Duration>,
+        incoming: &mut Vec<u8>,
+        outgoing: &mut Vec<u8>,
+        now: Duration,
+        wake: &mut Option<Duration>,
+    ) -> bool {
+        if task.is_reset_called() {
+            return false;
+        }
+        let out_len_before = outgoing.len();
+        let mut rw = ReadWrite {
+            now,
+            incoming_buffer: mem::take(incoming),
+            expected_incoming_bytes: Some(0),
+            read_bytes: 0,
+            write_bytes_queued: outgoing.len(),
+            write_bytes_queueable: Some(BUF - outgoing.len()),
+            write_buffers: vec![mem::take(outgoing)],
+            wake_up_after: *wake,
+        };
+        task.read_write(&mut rw);
+        let read = rw.read_bytes;
+        *wake = rw.wake_up_after;
+        *incoming = rw.incoming_buffer;
+        *outgoing = rw.write_buffers.drain(..).flatten().collect();
+        read != 0 || outgoing.len() != out_len_before
+    }
+
+    let mut a2b = Vec::new();
+    let mut b2a = Vec::new();
+    let mut now = Duration::ZERO;
+    let mut wake_a = None;
+    let mut wake_b = None;
+    let ceiling = Duration::from_millis(100);
+    let mut idle_advances = 0u32;
+    let mut bob_protocols: BTreeMap<collection::SubstreamId, String> = BTreeMap::new();
+    let mut opens = 0usize;
+    let mut grandpa_asked = 0usize;
+    let mut bob_opened = false;
+    let mut errors = Vec::new();
+    let mut statement_asked = Vec::new();
+    let mut statement_opens = 0usize;
+    let mut statement_connected = Vec::new();
+
+    loop {
+        let mut progress = false;
+
+        while let Some((_, msg)) = alice.network.pull_message_to_connection() {
+            if let Some(task) = alice.task.as_mut() {
+                task.inject_coordinator_message(&now, msg);
+            }
+            progress = true;
+        }
+        while let Some((_, msg)) = bob_network.pull_message_to_connection() {
+            if let Some(task) = bob_task.as_mut() {
+                task.inject_coordinator_message(&now, msg);
+            }
+            progress = true;
+        }
+
+        if let Some(task) = alice.task.as_mut() {
+            progress |= read_write(task, &mut b2a, &mut a2b, now, &mut wake_a);
+        }
+        if let Some(task) = bob_task.as_mut() {
+            progress |= read_write(task, &mut a2b, &mut b2a, now, &mut wake_b);
+        }
+
+        loop {
+            let Some(task) = alice.task.take() else { break };
+            let (task_back, msg) = task.pull_message_to_coordinator();
+            alice.task = task_back;
+            match msg {
+                Some(m) => {
+                    alice.network.inject_connection_message(alice.conn_id, m);
+                    progress = true;
+                }
+                None => break,
+            }
+            if alice.task.is_none() {
+                break;
+            }
+        }
+        loop {
+            let Some(task) = bob_task.take() else { break };
+            let (task_back, msg) = task.pull_message_to_coordinator();
+            bob_task = task_back;
+            match msg {
+                Some(m) => {
+                    bob_network.inject_connection_message(bob_conn_id, m);
+                    progress = true;
+                }
+                None => break,
+            }
+            if bob_task.is_none() {
+                break;
+            }
+        }
+
+        while let Some(event) = alice.network.next_event() {
+            progress = true;
+            match event {
+                Event::HandshakeFinished { .. } => alice
+                    .network
+                    .gossip_open(
+                        alice.chain_id,
+                        &bob_peer_id,
+                        GossipKind::ConsensusTransactions,
+                    )
+                    .unwrap(),
+                Event::GossipSecondaryClosed { error, .. } => {
+                    errors.push(error);
+                    if reopen_on_event {
+                        alice
+                            .network
+                            .gossip_reopen_secondaries(alice.chain_id, &bob_peer_id)
+                            .unwrap();
+                    }
+                }
+                Event::StatementProtocolConnected { version, .. } => {
+                    statement_connected.push(version)
+                }
+                _ => {}
+            }
+        }
+        while let Some(event) = bob_network.next_event() {
+            progress = true;
+            match event {
+                collection::Event::InboundNegotiated {
+                    substream_id,
+                    protocol_name,
+                    ..
+                } => {
+                    let statement_version = statement_version(&protocol_name);
+                    statement_asked.extend(statement_version);
+                    if protocol_name == "/ipfs/ping/1.0.0" {
+                        bob_network.accept_inbound(substream_id, collection::InboundTy::Ping);
+                    } else if protocol_name == block_announces_name
+                        || protocol_name == transactions_name
+                        || (statement_version.is_some()
+                            && statement_version == bob_statement.map(|(version, _)| version))
+                    {
+                        bob_protocols.insert(substream_id, protocol_name);
+                        bob_network.accept_inbound(
+                            substream_id,
+                            collection::InboundTy::Notifications {
+                                max_handshake_size: 1024,
+                            },
+                        );
+                    } else {
+                        if protocol_name == grandpa_name {
+                            grandpa_asked += 1;
+                        }
+                        bob_network.reject_inbound(substream_id);
+                    }
+                }
+                collection::Event::NotificationsInOpen { substream_id, .. } => {
+                    if bob_protocols.get(&substream_id) == Some(&block_announces_name) {
+                        bob_network.accept_in_notifications(
+                            substream_id,
+                            bob_handshake.clone(),
+                            1024 * 1024,
+                        );
+                        continue;
+                    }
+                    if let Some((_, statement_replies)) = bob_statement
+                        && statement_version(&bob_protocols[&substream_id]).is_some()
+                    {
+                        statement_opens += 1;
+                        match statement_replies.get(statement_opens - 1) {
+                            Some(SecondaryReply::Accept) => {
+                                bob_network.accept_in_notifications(substream_id, Vec::new(), 1024)
+                            }
+                            _ => bob_network.reject_in_notifications(substream_id),
+                        }
+                        continue;
+                    }
+                    opens += 1;
+                    // A regression that reopens on its own would loop forever otherwise.
+                    assert!(
+                        opens <= replies.len() + 1,
+                        "transactions substream reopened without a call"
+                    );
+                    match replies
+                        .get(opens - 1)
+                        .copied()
+                        .unwrap_or(SecondaryReply::Refuse)
+                    {
+                        SecondaryReply::Refuse => {
+                            bob_network.reject_in_notifications(substream_id);
+                            if bob_opens_after_refusal && !bob_opened {
+                                bob_opened = true;
+                                bob_network.open_out_notifications(
+                                    bob_conn_id,
+                                    transactions_name.clone(),
+                                    Duration::from_secs(10),
+                                    Vec::new(),
+                                    1024,
+                                );
+                            }
+                        }
+                        SecondaryReply::Accept => {
+                            bob_network.accept_in_notifications(substream_id, Vec::new(), 1024)
+                        }
+                        SecondaryReply::OversizedHandshake => {
+                            bob_network.accept_in_notifications(substream_id, vec![0; 33], 1024)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if progress {
+            idle_advances = 0;
+            continue;
+        }
+
+        // Like `Harness::pump`: when nothing moves, advance time to the earliest requested
+        // wake-up, bounded so that pings don't keep the loop alive forever.
+        let next_wake = [wake_a, wake_b].into_iter().flatten().min();
+        match next_wake {
+            Some(w)
+                if idle_advances < 100 && cmp::max(now, w) + Duration::from_nanos(1) <= ceiling =>
+            {
+                now = cmp::max(now, w) + Duration::from_nanos(1);
+                idle_advances += 1;
+            }
+            _ => break,
+        }
+    }
+
+    (
+        (opens, grandpa_asked, errors, alice),
+        StatementExchange {
+            asked: statement_asked,
+            connected: statement_connected,
+        },
+    )
+}
+
+/// Issue #3412: a peer that refuses the transactions substream, as a full node without a slot
+/// for the light client does, is not asked again on its own. The refusal is reported once, and
+/// the gossip link stays open.
+#[test]
+fn secondary_substream_refusal_is_reported_not_reopened() {
+    let (opens, _, errors, alice) =
+        secondary_substream_exchange(&[SecondaryReply::Refuse], false, false);
+    assert_eq!(opens, 1);
+    assert!(matches!(
+        errors.as_slice(),
+        [Some(NotificationsOutErr::Substream(
+            established::NotificationsOutErr::RefusedHandshake
+        ))]
+    ));
+    assert!(alice.network.gossip_is_connected(
+        alice.chain_id,
+        &alice.remote,
+        GossipKind::ConsensusTransactions
+    ));
+}
+
+/// After an [`Event::GossipSecondaryClosed`], `gossip_reopen_secondaries` opens the missing
+/// substream again, and nothing more happens once the peer accepts it.
+#[test]
+fn gossip_reopen_secondaries_opens_the_missing_substream() {
+    let (opens, _, errors, _) = secondary_substream_exchange(
+        &[SecondaryReply::Refuse, SecondaryReply::Accept],
+        true,
+        false,
+    );
+    assert_eq!(opens, 2);
+    assert_eq!(errors.len(), 1);
+}
+
+/// litep2p force-closes the whole connection 5 seconds after opening its side of a substream
+/// pair that the peer never completes. A transactions substream Bob opens while Alice's is
+/// missing is therefore answered with hers at once, without a `gossip_reopen_secondaries` call.
+#[test]
+fn secondary_substream_opened_by_the_peer_is_answered_at_once() {
+    let (opens, _, errors, _) = secondary_substream_exchange(
+        &[SecondaryReply::Refuse, SecondaryReply::Accept],
+        false,
+        true,
+    );
+    assert_eq!(opens, 2);
+    assert_eq!(errors.len(), 1);
+}
+
+/// A protocol Bob answers he doesn't have (`ProtocolNotAvailable`) is asked once per link:
+/// the reopening that follows the transactions refusal leaves it alone.
+#[test]
+fn secondary_protocol_not_available_is_not_asked_again() {
+    let (opens, grandpa_asked, errors, alice) = secondary_substream_exchange(
+        &[SecondaryReply::Refuse, SecondaryReply::Accept],
+        true,
+        false,
+    );
+    assert_eq!(grandpa_asked, 1);
+    assert_eq!(opens, 2);
+    assert_eq!(errors.len(), 1);
+    assert!(alice.network.gossip_is_connected(
+        alice.chain_id,
+        &alice.remote,
+        GossipKind::ConsensusTransactions
+    ));
+}
+
+/// A secondary substream whose handshake exceeds the limit is final, like a protocol the peer
+/// doesn't have: no `GossipSecondaryClosed`, so no reopening asks for it again.
+#[test]
+fn secondary_handshake_too_large_is_final() {
+    let (opens, grandpa_asked, errors, alice) = secondary_substream_exchange(
+        &[SecondaryReply::OversizedHandshake, SecondaryReply::Accept],
+        true,
+        false,
+    );
+    assert_eq!(opens, 1);
+    assert!(errors.is_empty());
+    assert_eq!(grandpa_asked, 1);
+    assert!(alice.network.gossip_is_connected(
+        alice.chain_id,
+        &alice.remote,
+        GossipKind::ConsensusTransactions
+    ));
+}
+
+/// A peer that lacks `statement/3` and accepts `statement/2` gets the statement substream on
+/// `statement/2`, and the event reports that version.
+#[test]
+fn statement_substream_falls_back_to_the_version_of_the_peer() {
+    use codec::StatementProtocolVersion::{V2, V3};
+
+    let ((_, _, errors, _), statement) = secondary_substream_exchange_with_statement(
+        &[SecondaryReply::Accept],
+        Some((V2, &[SecondaryReply::Accept])),
+        false,
+        false,
+    );
+    assert!(errors.is_empty());
+    assert_eq!(statement.asked, [V3, V2]);
+    assert_eq!(statement.connected, [V2]);
+}
+
+/// A reopening steps over every statement version that the peer answered it doesn't have, here
+/// two of them, and asks for the one it refused.
+#[test]
+fn statement_reopening_skips_the_unavailable_versions() {
+    use codec::StatementProtocolVersion::{V1, V2, V3};
+
+    let ((_, _, errors, _), statement) = secondary_substream_exchange_with_statement(
+        &[SecondaryReply::Accept],
+        Some((V1, &[SecondaryReply::Refuse, SecondaryReply::Accept])),
+        true,
+        false,
+    );
+    assert_eq!(errors.len(), 1);
+    assert_eq!(statement.asked, [V3, V2, V1, V1]);
+    assert_eq!(statement.connected, [V1]);
 }

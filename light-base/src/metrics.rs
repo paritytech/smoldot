@@ -241,6 +241,16 @@ pub struct ChainMetrics {
 
     pub transactions_dropped: LabeledCounter<DropReasonKind>,
     pub json_rpc_requests: Counter,
+
+    /// Statements broadcast to at least one peer.
+    pub statements_submitted: Counter,
+    /// Statements broadcast to no peer.
+    pub statements_submit_not_sent: Counter,
+    /// Sum, over [`ChainMetrics::statements_submitted`], of the peers each statement was
+    /// queued to. The protocol has no acknowledgment, so this does not mean the peers kept it.
+    pub statements_submit_recipients: Counter,
+    /// Statements received from peers, before any filtering.
+    pub statements_received: Counter,
 }
 
 impl ChainMetrics {
@@ -439,6 +449,22 @@ pub fn snapshot(network: &NetworkMetrics, chain: &ChainMetrics) -> methods::Metr
             &chain.transactions_dropped,
         ),
         counter("jsonrpcRequestsTotal", chain.json_rpc_requests.get()),
+        methods::Metric {
+            name: Cow::Borrowed("statementsSubmittedTotal"),
+            ty: methods::MetricType::Counter,
+            entries: alloc::vec![
+                entry(&[("outcome", "sent")], chain.statements_submitted.get()),
+                entry(
+                    &[("outcome", "notSent")],
+                    chain.statements_submit_not_sent.get(),
+                ),
+            ],
+        },
+        counter(
+            "statementSubmitRecipientsTotal",
+            chain.statements_submit_recipients.get()
+        ),
+        counter("statementsReceivedTotal", chain.statements_received.get()),
     ];
 
     methods::MetricsSnapshot { metrics }
