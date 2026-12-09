@@ -16,7 +16,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use crate::network_service::{self, BroadcastStatementResult};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString as _},
+    vec::Vec,
+};
 use core::{num::NonZero, time::Duration};
 use smoldot::json_rpc::methods::{HexString, InvalidReason, StatementSubmitResult, TopicFilter};
 use smoldot::json_rpc::parse;
@@ -211,6 +215,24 @@ impl StatementSubscription {
     }
 }
 
+/// Builds the notification that ends a statement subscription whose client missed statements.
+///
+/// It carries `error` in place of `result`, the form in which a jsonrpsee server closes a
+/// subscription and on which a jsonrpsee client ends its stream.
+pub(super) fn subscription_closed_notification(subscription: &str) -> String {
+    parse::build_request(&parse::Request {
+        id_json: None,
+        method: "statement_statement",
+        params_json: Some(
+            &serde_json::json!({
+                "subscription": subscription,
+                "error": "Statements were missed because the notifications are read too slowly. Subscribe again.",
+            })
+            .to_string(),
+        ),
+    })
+}
+
 /// Set of active statement subscriptions together with a reverse index mapping each topic to the
 /// subscriptions that reference it.
 ///
@@ -306,6 +328,13 @@ impl StatementSubscriptions {
         true
     }
 
+    /// Removes every subscription and returns their IDs.
+    pub(super) fn clear(&mut self) -> Vec<String> {
+        self.by_topic.clear();
+        self.wildcard.clear();
+        self.subscriptions.drain().map(|(id, _)| id).collect()
+    }
+
     pub(super) fn shrink_to_fit(&mut self) {
         self.subscriptions.shrink_to_fit();
         for ids in self.by_topic.values_mut() {
@@ -393,7 +422,6 @@ impl StatementSubscriptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::ToString as _;
     use core::time::Duration;
     use futures_lite::future::block_on;
 
@@ -800,5 +828,31 @@ mod tests {
         // The topic entry must have been cleaned up, so a matching statement finds nothing.
         let matches = subs.matching(&[batch_entry(0xaa, vec![t1])]);
         assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn subscription_closed_notification_carries_error() {
+        let notification: serde_json::Value =
+            serde_json::from_str(&subscription_closed_notification("abcd")).unwrap();
+        assert_eq!(notification["method"], "statement_statement");
+        assert_eq!(notification["params"]["subscription"], "abcd");
+        assert!(notification["params"]["error"].is_string());
+        assert!(notification["params"].get("result").is_none());
+        assert!(notification.get("id").is_none());
+    }
+
+    #[test]
+    fn clear_returns_ids_and_cleans_reverse_index() {
+        let t1 = [1u8; 32];
+        let mut subs = make_subscriptions(vec![
+            ("a", TopicFilter::match_any(vec![t1]).unwrap(), None),
+            ("b", TopicFilter::Any, None),
+        ]);
+
+        let mut ids = subs.clear();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(subs.is_empty());
+        assert!(subs.matching(&[batch_entry(0xaa, vec![t1])]).is_empty());
     }
 }
