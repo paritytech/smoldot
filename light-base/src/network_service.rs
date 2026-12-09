@@ -4169,10 +4169,16 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     }
                     peering.topology.evict(&now);
 
-                    let cover = peering.topology.peers_for_topics(&peering.topics);
+                    let has_topics = !peering.topics.is_empty();
+                    let cover = peering.topology.peers_for_topics(
+                        &peering.topics,
+                        |peer| peering.steering.is_banned(peer, &now),
+                        |peer| peering.steering.is_covering(peer),
+                    );
                     peering.steering.update_peers_needing_connections(
                         cover,
                         peering.topology.statement_peers(),
+                        has_topics,
                         &now,
                     );
                     let release = peering.steering.peers_to_release();
@@ -4189,7 +4195,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                             (peer_id, addresses)
                         })
                         .collect::<Vec<_>>();
-                    let has_topics = !peering.topics.is_empty();
 
                     let mut closed = Vec::new();
                     for peer_id in release {
