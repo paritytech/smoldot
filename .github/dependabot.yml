@@ -5,9 +5,19 @@ updates:
     labels: []
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 5
     groups:
-      cargo:
+      # Crates assumed to follow semver, so minor bumps are safe to group.
+      cargo-known-good-semver:
+        patterns:
+          - "*serde*"
+          - "clap"
+          - "tokio"
+          - "anyhow"
+        update-types: ["minor", "patch"]
+      cargo-patch:
         patterns: ["*"]
+        update-types: ["patch"]
       cargo-security:
         applies-to: security-updates
         patterns: ["*"]
