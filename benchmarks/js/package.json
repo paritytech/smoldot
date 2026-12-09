@@ -2,7 +2,7 @@
   "type": "module",
   "private": true,
   "dependencies": {
-    "polkadot-api": "^2.1.0",
+    "polkadot-api": "^3.3.0",
     "smoldot": "file:../../wasm-node/javascript"
   }
 }
