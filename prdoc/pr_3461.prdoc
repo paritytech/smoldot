@@ -1,7 +1,0 @@
-changes:
-  - section: fixed
-    description: |
-      A gossip peer that closes its statement substream, while keeping block
-      announces open, is no longer counted as a statement peer, so submitted
-      statements are not sent to it.
-fixes: [3460]
