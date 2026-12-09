@@ -1,8 +1,0 @@
-changes:
-  - section: fixed
-    description: |
-      Adding a chain with the statement store now works when an earlier
-      `addChain` call added the same chain without it. The statement protocol
-      used to stay off, so subscriptions received nothing and a submitted
-      statement reached no peer.
-fixes: [3476]
