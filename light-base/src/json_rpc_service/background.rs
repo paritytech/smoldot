@@ -621,7 +621,20 @@ fn lifecycle_state_to_json_rpc(
             }
             lifecycle_service::Phase::Ready => methods::LifecyclePhase::Ready,
         },
-        num_peers: state.num_peers,
+        peers: methods::LifecyclePeers {
+            block_announces: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::BlockAnnounces),
+            transactions: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::Transactions),
+            grandpa: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::Grandpa),
+            statement: state
+                .peers
+                .get(network_service::NotificationsProtocolKind::Statement),
+        },
         health: match state.health {
             lifecycle_service::Health::Ok => methods::LifecycleHealth::Ok,
             lifecycle_service::Health::Stalled { reason } => methods::LifecycleHealth::Stalled {
@@ -768,6 +781,15 @@ pub(super) async fn run<TPlat: PlatformRef>(
         statement_events_rx: None,
         platform: config.platform,
     };
+
+    if let Some(config) = &me.statement_protocol_config {
+        me.network_service
+            .enable_statement_protocol(network_service::TopicAffinityConfig {
+                bloom_seed: config.bloom_seed(),
+                false_positive_rate: config.false_positive_rate(),
+            })
+            .await;
+    }
 
     loop {
         // Yield at every loop in order to provide better tasks granularity.

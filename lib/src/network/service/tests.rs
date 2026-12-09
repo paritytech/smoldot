@@ -403,6 +403,53 @@ fn statement_substream_follows_block_announces() {
     assert_count!(events, Alice, StatementProtocolDisconnected, 0);
 }
 
+/// Enabling the statement protocol on a running chain opens the statement substream of the
+/// gossip link that is already open.
+#[test]
+fn enabling_statement_protocol_opens_substream_on_open_link() {
+    let mut harness = Harness::connected(false, true);
+    let bob = harness.alice.remote.clone();
+    let chain_id = harness.alice.chain_id;
+
+    let events = harness.open_gossip_link();
+    assert_count!(events, Alice, StatementProtocolConnected, 0);
+
+    harness.alice.network.enable_statement_protocol(chain_id);
+    let events = harness.pump();
+    assert_count!(events, Alice, StatementProtocolConnected, 1);
+    assert!(
+        harness
+            .alice
+            .network
+            .gossip_is_connected(chain_id, &bob, GossipKind::Statement)
+    );
+}
+
+/// Enabling the statement protocol on a chain that already has it leaves the open statement
+/// substream alone.
+#[test]
+fn enabling_statement_protocol_twice_keeps_substream() {
+    let mut harness = Harness::connected(true, true);
+    let bob = harness.alice.remote.clone();
+    let chain_id = harness.alice.chain_id;
+
+    let events = harness.open_gossip_link();
+    assert_count!(events, Alice, StatementProtocolConnected, 1);
+
+    harness.alice.network.enable_statement_protocol(chain_id);
+    let events = harness.pump();
+    assert_count!(events, Alice, StatementProtocolConnected, 0);
+    assert_count!(events, Alice, StatementProtocolDisconnected, 0);
+    assert_count!(events, Bob, StatementProtocolConnected, 0);
+    assert_count!(events, Bob, StatementProtocolDisconnected, 0);
+    assert!(
+        harness
+            .alice
+            .network
+            .gossip_is_connected(chain_id, &bob, GossipKind::Statement)
+    );
+}
+
 /// Losing the connection on one side ends that side's gossip link with one event. The other
 /// side is never told, the way a dropped socket looks from the outside.
 #[test]

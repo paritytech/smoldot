@@ -57,10 +57,13 @@ On failure it posts a comment on the PR explaining the fix, with a link that
 creates the file from the template. The comment is updated on each run and
 deleted once the check passes.
 
-The workflow uses `pull_request_target`, so it can comment on PRs from forks.
-It runs the version of the workflow and scripts from `main` and never checks
-out the PR's code: it reads the PR's files through the GitHub API. Changes to
-these files take effect only once merged.
+The comment is posted by `.github/workflows/prdoc-comment.yml`, which
+`workflow_run` starts once `check-prdoc` completes. It runs from `main` with a
+token that can comment on PRs, also on PRs from forks. It uses nothing from the
+`check-prdoc` run: it finds the PR from the run's head commit and checks it
+again, reading the PR's files through the GitHub API, without checking out the
+PR's code. Changes to `prdoc-comment.yml`, and to the scripts it runs, take
+effect only once merged.
 
 ## Release
 
