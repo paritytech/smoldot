@@ -479,6 +479,7 @@ mod tests {
                 "bad-merkle-proof",
                 "bad-warp-sync-fragment",
                 "invalid-call-proof",
+                "incomplete-call-proof",
                 "blocks-request-failed",
                 "call-proof-request-failed",
                 "child-storage-request-failed",

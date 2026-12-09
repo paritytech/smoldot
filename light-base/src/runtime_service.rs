@@ -2512,20 +2512,20 @@ async fn run_background<TPlat: PlatformRef>(
                                 virtual_machine_call_duration = ?timing.virtual_machine_call_duration,
                                 proof_access_duration = ?timing.proof_access_duration,
                             );
-                            let severity = match error {
-                                RuntimeCallInaccessibleError::MissingProofEntry => {
-                                    network_service::BanSeverity::Low
-                                }
-                                _ => network_service::BanSeverity::High,
+                            let (severity, reason) = match error {
+                                RuntimeCallInaccessibleError::MissingProofEntry => (
+                                    network_service::BanSeverity::Low,
+                                    network_service::BanReason::IncompleteCallProof,
+                                ),
+                                _ => (
+                                    network_service::BanSeverity::High,
+                                    network_service::BanReason::InvalidCallProof,
+                                ),
                             };
                             operation.inaccessible_errors.push(error);
                             background
                                 .network_service
-                                .ban_and_disconnect(
-                                    call_proof_sender,
-                                    severity,
-                                    network_service::BanReason::InvalidCallProof,
-                                )
+                                .ban_and_disconnect(call_proof_sender, severity, reason)
                                 .await;
                         }
                     }

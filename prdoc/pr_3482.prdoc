@@ -3,6 +3,7 @@ changes:
     description: |
       A peer whose call proof misses an entry is now banned for 10 seconds
       instead of with a high-severity ban, since smoldot can read data the full
-      node did not read when it built the proof. A call proof that fails to
-      decode or verify still gives a high-severity ban.
-related: [3448]
+      node did not read when it built the proof. These bans are counted under
+      the new `incomplete-call-proof` ban reason. A call proof that fails to
+      decode or verify still gives a high-severity `invalid-call-proof` ban.
+related: [3448, 3457]

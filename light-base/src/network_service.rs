@@ -450,6 +450,7 @@ pub enum BanReason {
     BadMerkleProof,
     BadWarpSyncFragment,
     InvalidCallProof,
+    IncompleteCallProof,
     BlocksRequestFailed,
     CallProofRequestFailed,
     ChildStorageRequestFailed,
