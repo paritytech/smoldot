@@ -245,7 +245,7 @@ jobs:
           ref: main
           # Empty npm_tag on push-to-main → automation omits `--tag` → npm defaults to `latest`.
           # On workflow_dispatch → steps.devver.outputs.tag is non-empty.
-          inputs: '${{ format(''{{ "repo": "{0}", "run_id": "{1}", "artifact_name": "npm-package-{2}", "npm_tag": "{3}" }}'', github.repository, github.run_id, github.sha, steps.devver.outputs.tag) }}'
+          inputs: '${{ format(''{{ "repo": "{0}", "run_id": "{1}", "trusted_publishing": "yes", "artifact_name": "npm-package-{2}", "npm_tag": "{3}" }}'', github.repository, github.run_id, github.sha, steps.devver.outputs.tag) }}'
         env:
           GITHUB_TOKEN: ${{ secrets.NPM_PUBLISH_AUTOMATION_TOKEN }}
 
