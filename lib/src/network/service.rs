@@ -127,7 +127,7 @@ pub struct Config {
     /// This is a defensive measure against users passing a dummy seed instead of actual entropy.
     pub randomness_seed: [u8; 32],
 
-    /// Amount of time after which a connection hathat ndshake is considered to have taken too long
+    /// Amount of time after which a connection handshake is considered to have taken too long
     /// and must be aborted.
     pub handshake_timeout: Duration,
 }
@@ -272,7 +272,7 @@ pub struct ChainNetwork<TChain, TConn, TNow> {
     established_bitswap_desired: hashbrown::HashSet<PeerIndex, fnv::FnvBuildHasher>,
 
     /// All the Bitswap protocols, indexed by `PeerId`, direction, and state.
-    /// TODO: as with Notifications protocol, unclear whether PeerId should come before or after
+    /// TODO: as with Notifications protocol, unclear whether `PeerId` should come before or after
     /// the state, same for direction/state.
     bitswap_substreams_by_peer_id: BTreeSet<(
         PeerIndex,
@@ -289,7 +289,7 @@ pub struct ChainNetwork<TChain, TConn, TNow> {
     /// Used by [`ChainNetwork::kademlia_capable_peers`].
     kademlia_capable_peers: BTreeSet<(usize, PeerIndex)>,
 
-    /// Peers known to support a chain's statement/2 protocol, as determined by Identify
+    /// Peers known to support a chain's statement/3 protocol, as determined by Identify
     /// responses. Used by [`ChainNetwork::statement_capable_peers`].
     statement_capable_peers: BTreeSet<(usize, PeerIndex)>,
 }
@@ -641,6 +641,10 @@ where
             NotificationsProtocol::Statement {
                 chain_index: chain_id.0,
                 version: codec::StatementProtocolVersion::V2,
+            },
+            NotificationsProtocol::Statement {
+                chain_index: chain_id.0,
+                version: codec::StatementProtocolVersion::V3,
             },
         ] {
             for (protocol, peer_index, direction, state, substream_id) in self
@@ -1789,7 +1793,7 @@ where
                             // chain's Kad protocol name. The response is consumed internally
                             // (no `Event::RequestResult` is emitted for Identify).
                             // `statement_capable_peers` is populated the same way from the
-                            // statement/2 protocol name, for chains that use statements.
+                            // statement/3 protocol name.
                             if let Ok(payload) = response {
                                 if let Ok(decoded) = codec::decode_identify_response(&payload) {
                                     let advertised: Vec<&str> = decoded.protocols.collect();
@@ -1805,18 +1809,19 @@ where
                                                 .insert((chain_index, peer_index));
                                         }
 
-                                        if chain.enable_statement_protocol {
-                                            let statement_name = codec::encode_protocol_name_string(
-                                                codec::ProtocolName::Statement {
-                                                    genesis_hash: chain.genesis_hash,
-                                                    fork_id: chain.fork_id.as_deref(),
-                                                    version: codec::StatementProtocolVersion::V2,
-                                                },
-                                            );
-                                            if advertised.iter().any(|p| *p == statement_name) {
-                                                self.statement_capable_peers
-                                                    .insert((chain_index, peer_index));
-                                            }
+                                        // Recorded even while the chain has the protocol off,
+                                        // as Identify is sent once per peer and
+                                        // `enable_statement_protocol` can come later.
+                                        let statement_name = codec::encode_protocol_name_string(
+                                            codec::ProtocolName::Statement {
+                                                genesis_hash: chain.genesis_hash,
+                                                fork_id: chain.fork_id.as_deref(),
+                                                version: codec::StatementProtocolVersion::V3,
+                                            },
+                                        );
+                                        if advertised.iter().any(|p| *p == statement_name) {
+                                            self.statement_capable_peers
+                                                .insert((chain_index, peer_index));
                                         }
                                     }
                                 }
@@ -2188,6 +2193,10 @@ where
                                             chain_index,
                                             version: codec::StatementProtocolVersion::V2,
                                         },
+                                        NotificationsProtocol::Statement {
+                                            chain_index,
+                                            version: codec::StatementProtocolVersion::V3,
+                                        },
                                     ] {
                                         if keep_statement
                                             && matches!(
@@ -2341,32 +2350,34 @@ where
                             );
 
                             // A statement substream anchoring a `GossipKind::Statement` link
-                            // has its own event. Only the V2 to V1 fallback comes first, and
-                            // not on a connection that is shutting down.
+                            // has its own event. Only the fallback to an older version comes
+                            // first, and not on a connection that is shutting down.
                             if let Err(error) = &result {
-                                let is_wanted_statement_link = matches!(
-                                    substream_protocol,
-                                    NotificationsProtocol::Statement { .. }
-                                ) && self
-                                    .statement_link_wanted(chain_index, peer_index);
+                                let wanted_statement_link_version = match substream_protocol {
+                                    NotificationsProtocol::Statement { version, .. }
+                                        if self.statement_link_wanted(chain_index, peer_index) =>
+                                    {
+                                        Some(version)
+                                    }
+                                    _ => None,
+                                };
 
-                                let is_v2_fallback = matches!(
-                                    (error, substream_protocol),
+                                let fallback = match (error, substream_protocol) {
                                     (
                                         collection::NotificationsOutErr::Substream(
                                             established::NotificationsOutErr::ProtocolNotAvailable,
                                         ),
-                                        NotificationsProtocol::Statement {
-                                            version: codec::StatementProtocolVersion::V2,
-                                            ..
-                                        },
-                                    )
-                                );
+                                        NotificationsProtocol::Statement { version, .. },
+                                    ) => statement_fallback_version(version),
+                                    _ => None,
+                                };
 
                                 let shutting_down =
                                     self.inner.connection_state(connection_id).shutting_down;
 
-                                if is_wanted_statement_link && (shutting_down || !is_v2_fallback) {
+                                if let Some(version) = wanted_statement_link_version
+                                    && (shutting_down || fallback.is_none())
+                                {
                                     let error = error.clone();
                                     self.close_notification_substreams(
                                         peer_index,
@@ -2376,6 +2387,7 @@ where
                                     return Some(Event::StatementProtocolOpenFailed {
                                         peer_id: self.peers[peer_index.0].clone(),
                                         chain_id: ChainId(chain_index),
+                                        version,
                                         error,
                                     });
                                 }
@@ -2396,8 +2408,8 @@ where
                                     true,
                                 );
 
-                                // Statement V2 unavailable: fall back to V1.
-                                if is_v2_fallback {
+                                // Statement version unavailable: fall back to the older one.
+                                if let Some(version) = fallback {
                                     if link_open {
                                         self.secondary_protocols_unavailable
                                             .insert((peer_index, substream_protocol));
@@ -2407,7 +2419,7 @@ where
                                         peer_index,
                                         NotificationsProtocol::Statement {
                                             chain_index,
-                                            version: codec::StatementProtocolVersion::V1,
+                                            version,
                                         },
                                     );
                                     continue;
@@ -2616,6 +2628,10 @@ where
                                 NotificationsProtocol::Statement {
                                     chain_index,
                                     version: codec::StatementProtocolVersion::V2,
+                                },
+                                NotificationsProtocol::Statement {
+                                    chain_index,
+                                    version: codec::StatementProtocolVersion::V3,
                                 },
                             ] {
                                 if keep_statement
@@ -3090,7 +3106,8 @@ where
                                     statements,
                                 });
                             }
-                            codec::StatementProtocolVersion::V2 => {
+                            codec::StatementProtocolVersion::V2
+                            | codec::StatementProtocolVersion::V3 => {
                                 match codec::decode_statement_message(&notification) {
                                     Ok(codec::StatementMessage::Statements(statements)) => {
                                         if statements.is_empty() {
@@ -3896,6 +3913,11 @@ where
                                 codec::ProtocolName::Statement {
                                     genesis_hash: chain.genesis_hash,
                                     fork_id: chain.fork_id.as_deref(),
+                                    version: codec::StatementProtocolVersion::V3,
+                                },
+                                codec::ProtocolName::Statement {
+                                    genesis_hash: chain.genesis_hash,
+                                    fork_id: chain.fork_id.as_deref(),
                                     version: codec::StatementProtocolVersion::V2,
                                 },
                                 codec::ProtocolName::Statement {
@@ -3987,7 +4009,7 @@ where
     ///
     /// Identify is sent at most once per peer (on first established connection). Peers that
     /// connected before [`ChainNetwork::add_chain`] was called for this chain will not appear
-    /// in this set even if their Identify response advertised the chain's Kad protocol — only
+    /// in this set even if their Identify response advertised the chain's Kad protocol - only
     /// peers whose Identify response is processed *after* the chain was added are inserted.
     ///
     /// # Panic
@@ -4001,10 +4023,9 @@ where
             .map(|(_, peer_index)| &self.peers[peer_index.0])
     }
 
-    /// Returns the list of peers known to support the statement/2 protocol of the given chain,
+    /// Returns the list of peers known to support the statement/3 protocol of the given chain,
     /// as determined by their Identify protocol response.
     ///
-    /// Always empty if [`ChainConfig::enable_statement_protocol`] is `false` for this chain.
     /// The same limits as [`ChainNetwork::kademlia_capable_peers`] apply: Identify is sent at
     /// most once per peer, so peers that connected before the chain was added are missing.
     ///
@@ -4038,30 +4059,66 @@ where
     ) -> impl Iterator<Item = &PeerId> {
         assert!(self.chains.contains(chain_id.0));
 
-        gossip_kind_anchor_protocols(chain_id.0, kind).flat_map(move |protocol| {
-            self.notification_substreams_by_peer_id
-                .range(
-                    (
-                        protocol,
-                        PeerIndex(usize::MIN),
-                        SubstreamDirection::Out,
-                        NotificationsSubstreamState::MIN,
-                        SubstreamId::MIN,
-                    )
-                        ..=(
-                            protocol,
-                            PeerIndex(usize::MAX),
-                            SubstreamDirection::Out,
-                            NotificationsSubstreamState::MAX,
-                            SubstreamId::MAX,
-                        ),
+        gossip_kind_anchor_protocols(chain_id.0, kind)
+            .flat_map(move |protocol| self.open_outbound_substream_peers(protocol))
+            .map(|peer_index| &self.peers[peer_index.0])
+    }
+
+    /// Returns the number of peers with an open outbound substream of the given protocol, any
+    /// version of it for statements.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the [`ChainId`] is invalid.
+    ///
+    pub fn num_peers(&self, chain_id: ChainId, protocol: NotificationsProtocolKind) -> usize {
+        assert!(self.chains.contains(chain_id.0));
+
+        let chain_index = chain_id.0;
+        let protocols: &[NotificationsProtocol] = match protocol {
+            NotificationsProtocolKind::BlockAnnounces => {
+                &[NotificationsProtocol::BlockAnnounces { chain_index }]
+            }
+            NotificationsProtocolKind::Transactions => {
+                &[NotificationsProtocol::Transactions { chain_index }]
+            }
+            NotificationsProtocolKind::Grandpa => &[NotificationsProtocol::Grandpa { chain_index }],
+            NotificationsProtocolKind::Statement => &statement_protocols(chain_index),
+        };
+
+        protocols
+            .iter()
+            .flat_map(|protocol| self.open_outbound_substream_peers(*protocol))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    fn open_outbound_substream_peers(
+        &self,
+        protocol: NotificationsProtocol,
+    ) -> impl Iterator<Item = PeerIndex> {
+        self.notification_substreams_by_peer_id
+            .range(
+                (
+                    protocol,
+                    PeerIndex(usize::MIN),
+                    SubstreamDirection::Out,
+                    NotificationsSubstreamState::MIN,
+                    SubstreamId::MIN,
                 )
-                .filter(move |(_, _, d, s, _)| {
-                    *d == SubstreamDirection::Out
-                        && matches!(*s, NotificationsSubstreamState::Open { .. })
-                })
-                .map(|(_, peer_index, _, _, _)| &self.peers[peer_index.0])
-        })
+                    ..=(
+                        protocol,
+                        PeerIndex(usize::MAX),
+                        SubstreamDirection::Out,
+                        NotificationsSubstreamState::MAX,
+                        SubstreamId::MAX,
+                    ),
+            )
+            .filter(|(_, _, d, s, _)| {
+                *d == SubstreamDirection::Out
+                    && matches!(*s, NotificationsSubstreamState::Open { .. })
+            })
+            .map(|(_, peer_index, _, _, _)| *peer_index)
     }
 
     /// Returns `true` if a gossip link of the given kind is open with the given peer.
@@ -4223,8 +4280,8 @@ where
             )
         }
 
-        // Open the substream the link is anchored on. A statement link starts with V2 and
-        // falls back to V1 if the peer doesn't support it.
+        // Open the substream the link is anchored on. A statement link starts with V3 and
+        // falls back to V2, then to V1, if the peer doesn't support it.
         let (anchor_protocol, anchor_protocol_name) = match kind {
             GossipKind::ConsensusTransactions => (
                 NotificationsProtocol::BlockAnnounces {
@@ -4238,12 +4295,12 @@ where
             GossipKind::Statement => (
                 NotificationsProtocol::Statement {
                     chain_index: chain_id.0,
-                    version: codec::StatementProtocolVersion::V2,
+                    version: codec::StatementProtocolVersion::V3,
                 },
                 codec::ProtocolName::Statement {
                     genesis_hash: chain_info.genesis_hash,
                     fork_id: chain_info.fork_id.as_deref(),
-                    version: codec::StatementProtocolVersion::V2,
+                    version: codec::StatementProtocolVersion::V3,
                 },
             ),
         };
@@ -4476,6 +4533,30 @@ where
         self.reopen_secondaries(chain_id.0, peer_index)
     }
 
+    /// Turns on the Statement Store networking protocol of a chain added with
+    /// [`ChainConfig::enable_statement_protocol`] set to `false`, and opens the statement
+    /// substream of every open [`GossipKind::ConsensusTransactions`] link. Has no effect if the
+    /// protocol is already on.
+    ///
+    /// # Panic
+    ///
+    /// Panics if the [`ChainId`] is invalid.
+    ///
+    pub fn enable_statement_protocol(&mut self, chain_id: ChainId) {
+        if core::mem::replace(&mut self.chains[chain_id.0].enable_statement_protocol, true) {
+            return;
+        }
+
+        let peers = self
+            .gossip_connected_peers(chain_id, GossipKind::ConsensusTransactions)
+            .cloned()
+            .collect::<Vec<_>>();
+        for peer_id in peers {
+            // A link whose connection is shutting down is skipped.
+            let _ = self.gossip_reopen_secondaries(chain_id, &peer_id);
+        }
+    }
+
     /// Implementation of [`ChainNetwork::gossip_reopen_secondaries`] by chain and peer index.
     fn reopen_secondaries(
         &mut self,
@@ -4680,7 +4761,7 @@ where
                         notification.extend_from_slice(&statement);
                         notification
                     }
-                    codec::StatementProtocolVersion::V2 => {
+                    codec::StatementProtocolVersion::V2 | codec::StatementProtocolVersion::V3 => {
                         codec::encode_statements_message(&[&statement])
                     }
                 };
@@ -4708,20 +4789,20 @@ where
         };
         let chain_index = chain_id.0;
 
-        match self.find_statement_protocol_for_peer(peer_index, chain_index) {
-            Some(codec::StatementProtocolVersion::V2) => {}
+        let version = match self.find_statement_protocol_for_peer(peer_index, chain_index) {
             Some(codec::StatementProtocolVersion::V1) => {
                 return Err(SendTopicAffinityError::ProtocolV1);
             }
+            Some(version) => version,
             None => return Err(SendTopicAffinityError::NoConnection),
-        }
+        };
 
         let notification = codec::encode_topic_affinity_message(filter);
         self.queue_notification(
             target,
             NotificationsProtocol::Statement {
                 chain_index,
-                version: codec::StatementProtocolVersion::V2,
+                version,
             },
             notification,
         )
@@ -4737,6 +4818,7 @@ where
         chain_index: usize,
     ) -> Option<codec::StatementProtocolVersion> {
         for version in [
+            codec::StatementProtocolVersion::V3,
             codec::StatementProtocolVersion::V2,
             codec::StatementProtocolVersion::V1,
         ] {
@@ -5020,7 +5102,7 @@ where
     ///
     /// This can be used to close either a pending opening (after [`ChainNetwork::bitswap_open`]
     /// and before [`Event::BitswapConnected`], [`Event::BitswapOpenFailed`] was generated), or a
-    /// fully open Bitswap susbstream (before [`Event::BitswapDisconnected`] event is generated).
+    /// fully open Bitswap substream (before [`Event::BitswapDisconnected`] event is generated).
     ///
     /// Also closes any inbound Bitswap substreams with that peer, since inbound substreams are
     /// only allowed when an outbound substream is open.
@@ -5441,12 +5523,12 @@ where
                     .enable_statement_protocol
                     .then_some(NotificationsProtocol::Statement {
                         chain_index,
-                        version: codec::StatementProtocolVersion::V2,
+                        version: codec::StatementProtocolVersion::V3,
                     }),
             )
         {
-            // A statement substream of either version counts, as a `GossipKind::Statement` link
-            // may have fallen back to V1 already.
+            // A statement substream of any version counts, as a `GossipKind::Statement` link
+            // may have fallen back to an older one already.
             let already_exists = match protocol {
                 NotificationsProtocol::Statement { .. } => {
                     self.gossip_link_exists(chain_index, peer_index, GossipKind::Statement)
@@ -5459,22 +5541,19 @@ where
                 continue;
             }
 
-            // Statement V2 unavailable: V1 may do.
-            let protocol = match protocol {
-                NotificationsProtocol::Statement {
-                    version: codec::StatementProtocolVersion::V2,
-                    ..
-                } if self
+            // Statement version unavailable: an older one may do.
+            let mut protocol = protocol;
+            while let NotificationsProtocol::Statement { version, .. } = protocol
+                && let Some(version) = statement_fallback_version(version)
+                && self
                     .secondary_protocols_unavailable
-                    .contains(&(peer_index, protocol)) =>
-                {
-                    NotificationsProtocol::Statement {
-                        chain_index,
-                        version: codec::StatementProtocolVersion::V1,
-                    }
-                }
-                protocol => protocol,
-            };
+                    .contains(&(peer_index, protocol))
+            {
+                protocol = NotificationsProtocol::Statement {
+                    chain_index,
+                    version,
+                };
+            }
             if self
                 .secondary_protocols_unavailable
                 .contains(&(peer_index, protocol))
@@ -5699,7 +5778,7 @@ impl<TChain, TConn, TNow> ops::IndexMut<ConnectionId> for ChainNetwork<TChain, T
     }
 }
 
-/// Kind of gossip link. Each kind is anchored on one notifications protocol, either version of
+/// Kind of gossip link. Each kind is anchored on one notifications protocol, any version of
 /// it for statements: the link exists as long as an outbound substream of that protocol exists,
 /// and closes with it.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::VariantArray)]
@@ -5720,6 +5799,15 @@ impl GossipKind {
     const MAX: Self = Self::VARIANTS[Self::VARIANTS.len() - 1];
 }
 
+/// Notifications protocol of a chain, without its version. See [`ChainNetwork::num_peers`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::VariantArray)]
+pub enum NotificationsProtocolKind {
+    BlockAnnounces,
+    Transactions,
+    Grandpa,
+    Statement,
+}
+
 /// Notifications protocols of a consensus and transactions link of the given chain.
 fn consensus_transactions_protocols(chain_index: usize) -> [NotificationsProtocol; 3] {
     [
@@ -5729,8 +5817,8 @@ fn consensus_transactions_protocols(chain_index: usize) -> [NotificationsProtoco
     ]
 }
 
-/// Both versions of the statement protocol of the given chain.
-fn statement_protocols(chain_index: usize) -> [NotificationsProtocol; 2] {
+/// Every version of the statement protocol of the given chain.
+fn statement_protocols(chain_index: usize) -> [NotificationsProtocol; 3] {
     [
         NotificationsProtocol::Statement {
             chain_index,
@@ -5740,7 +5828,22 @@ fn statement_protocols(chain_index: usize) -> [NotificationsProtocol; 2] {
             chain_index,
             version: codec::StatementProtocolVersion::V2,
         },
+        NotificationsProtocol::Statement {
+            chain_index,
+            version: codec::StatementProtocolVersion::V3,
+        },
     ]
+}
+
+/// Version to ask for once a peer answers that it doesn't speak `version`.
+fn statement_fallback_version(
+    version: codec::StatementProtocolVersion,
+) -> Option<codec::StatementProtocolVersion> {
+    match version {
+        codec::StatementProtocolVersion::V3 => Some(codec::StatementProtocolVersion::V2),
+        codec::StatementProtocolVersion::V2 => Some(codec::StatementProtocolVersion::V1),
+        codec::StatementProtocolVersion::V1 => None,
+    }
 }
 
 /// Notifications protocols a gossip link of the given kind is anchored on. The link exists as
@@ -5752,6 +5855,7 @@ fn gossip_kind_anchor_protocols(
     match kind {
         GossipKind::ConsensusTransactions => [
             Some(NotificationsProtocol::BlockAnnounces { chain_index }),
+            None,
             None,
         ],
         GossipKind::Statement => statement_protocols(chain_index).map(Some),
@@ -5997,7 +6101,7 @@ pub enum Event<TConn> {
 
     /// A statement protocol substream has been successfully negotiated with a peer.
     ///
-    /// Indicates which protocol version (V1 or V2) was agreed upon.
+    /// Indicates which protocol version was agreed upon.
     ///
     /// Happens as a result of a call to [`ChainNetwork::gossip_open`] with
     /// [`GossipKind::Statement`], and also after a [`Event::GossipConnected`] with the same peer,
@@ -6020,8 +6124,8 @@ pub enum Event<TConn> {
     /// the peer lacks the protocol.
     ///
     /// The error is the one of the last version tried. When the connection is shutting down,
-    /// no V1 fallback is attempted and the error can be the V2 refusal, which then says nothing
-    /// about the peer's support for the protocol.
+    /// no fallback is attempted and the error can be the refusal of a newer version, which then
+    /// says nothing about the peer's support for the older ones.
     ///
     /// A peer still desired under [`GossipKind::Statement`] is put back in
     /// [`ChainNetwork::connected_unopened_gossip_desired`]. The API user must remove it from
@@ -6032,6 +6136,8 @@ pub enum Event<TConn> {
         peer_id: PeerId,
         /// Chain of the gossip connection.
         chain_id: ChainId,
+        /// Last statement protocol version tried.
+        version: codec::StatementProtocolVersion,
         /// Problem that happened.
         error: NotificationsOutErr,
     },
@@ -6051,7 +6157,7 @@ pub enum Event<TConn> {
         chain_id: ChainId,
     },
 
-    /// Received a topic affinity bloom filter from a V2 peer.
+    /// Received a topic affinity bloom filter from a V2 or V3 peer.
     ///
     /// The filter indicates which statement topics the peer is interested in.
     /// Only statements matching the filter need to be sent to this peer.

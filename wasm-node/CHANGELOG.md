@@ -2,11 +2,43 @@
 
 ## Unreleased
 
+## 3.10.0 - 2026-12-08
+
+### Added
+
+- `sudo_unstable_metrics` now reports `statementsSubmittedTotal` (with outcome `sent` or `notSent`), `statementSubmitRecipientsTotal` and `statementsReceivedTotal`. ([#3493](https://github.com/paritytech/smoldot/pull/3493))
+
+### Changed
+
+- A submitted statement goes to the connected statement peers that are among the 20 closest known peers of one of its topics, instead of to every statement peer. Other statement peers are added when fewer than five take it. ([#3458](https://github.com/paritytech/smoldot/pull/3458); fixes [#3380](https://github.com/paritytech/smoldot/issues/3380))
+- The statement protocol now uses statement/3 first, then falls back to statement/2 and statement/1. Only peers on statement/3 are taken as replicas of a topic when picking the peers that receive a submitted statement. ([#3474](https://github.com/paritytech/smoldot/pull/3474))
+- A statement without topics is now rejected. Submitting one answers invalid with the reason noTopics, and one received from a peer reaches no subscription. Full nodes reject such statements since polkadot-sdk#13904. ([#3475](https://github.com/paritytech/smoldot/pull/3475))
+- Once a chain is synced, smoldot moves its gossip slots away from the chain spec bootnodes, one slot every 30 seconds, to other known peers. A freed bootnode can't take a slot of that chain again for 5 minutes. Before, the bootnodes kept the slots they got at start, so they reached their limit of light peers under load. ([#3480](https://github.com/paritytech/smoldot/pull/3480); fixes [#3471](https://github.com/paritytech/smoldot/issues/3471))
+- `lifecycle_unstable_followEvent` now reports a `peers` object with the number of peers for each notifications protocol (`blockAnnounces`, `transactions`, `grandpa`, `statement`) in place of `numPeers`. The old `numPeers` value is `peers.blockAnnounces`. ([#3493](https://github.com/paritytech/smoldot/pull/3493))
+
 ### Fixed
 
-- `ext_storage_clear_prefix`, `ext_default_child_storage_clear_prefix` and `ext_default_child_storage_storage_kill` now also remove the keys that were written earlier in the same runtime call, or by a previous call whose changes are passed in. Before, only keys of the stored state were removed, so a later read in the same call still returned them, and the storage changes of the call were wrong. As in Substrate, these keys are not counted in the returned number of removed keys and do not count towards the limit. This affects runtime calls executed locally, such as `chainHead_v1_call` and transaction validation. ([#3402](https://github.com/paritytech/smoldot/pull/3402); fixes [#3374](https://github.com/paritytech/smoldot/issues/3374))
-- Runtime calls that write to a child trie, such as a `ContractsApi_call` dry run, no longer fail with an inaccessible storage error, and no longer get the peers that served the call proof banned. ([#3395](https://github.com/paritytech/smoldot/pull/3395))
-- When the same chain is added several times, the statement subscriptions of one chain handle no longer erase the topics of the other handles from the topic filter sent to the peers. The filter now covers the subscriptions of all the handles, and uses the bloom seed and the false positive rate of the handle that added the chain first. ([#3462](https://github.com/paritytech/smoldot/pull/3462); fixes [#3447](https://github.com/paritytech/smoldot/issues/3447))
+- `ext_storage_clear_prefix` now ignores a prefix that starts with `:child_storage:`, as Substrate does. Before, such a call deleted the root entry of a child trie from the main trie while the child trie kept its content. ([#3456](https://github.com/paritytech/smoldot/pull/3456))
+- A gossip peer that closes its statement substream, while keeping block announces open, is no longer counted as a statement peer, so submitted statements are not sent to it. ([#3461](https://github.com/paritytech/smoldot/pull/3461); fixes [#3460](https://github.com/paritytech/smoldot/issues/3460))
+- When a chain is added several times, the statement topic filter covers the subscriptions of all its handles. ([#3462](https://github.com/paritytech/smoldot/pull/3462); fixes [#3447](https://github.com/paritytech/smoldot/issues/3447))
+- A GrandPa commit counts only the pre-commits on its target or on a known descendant of it towards the 2/3 threshold. Before, votes on unknown blocks counted too. A commit without enough confirmed votes stays pending until more blocks are known. ([#3472](https://github.com/paritytech/smoldot/pull/3472))
+- Adding a chain with the statement store now works when an earlier `addChain` call added the same chain without it. The statement protocol used to stay off, so subscriptions received nothing and a submitted statement reached no peer. ([#3489](https://github.com/paritytech/smoldot/pull/3489); fixes [#3476](https://github.com/paritytech/smoldot/issues/3476))
+
+## 3.9.0 - 2026-11-19
+
+### Added
+
+- Keep track of the known peers closest to each statement topic. ([#3400](https://github.com/paritytech/smoldot/pull/3400); fixes [#3377](https://github.com/paritytech/smoldot/issues/3377))
+- Statement subscriptions connect to the peers closest to the subscribed topics. ([#3404](https://github.com/paritytech/smoldot/pull/3404); fixes [#3379](https://github.com/paritytech/smoldot/issues/3379))
+
+### Changed
+
+- `state_subscribeStorage` notifies only keys whose value changed. ([#3442](https://github.com/paritytech/smoldot/pull/3442); fixes [#3413](https://github.com/paritytech/smoldot/issues/3413))
+
+### Fixed
+
+- `clear_prefix` / `storage_kill` host functions also remove keys written earlier in the same call. ([#3402](https://github.com/paritytech/smoldot/pull/3402); fixes [#3374](https://github.com/paritytech/smoldot/issues/3374))
+- Runtime calls that write to a child trie no longer fail or get peers banned. ([#3395](https://github.com/paritytech/smoldot/pull/3395))
 
 ## 3.8.0 - 2026-11-05
 

@@ -45,6 +45,19 @@ export default async function statementStoreReception(ctx) {
   const relay = await rpc.addChain({ chainSpec: files.RELAY_CHAIN_SPEC });
   report("addChain relay", true);
 
+  // A handle without the statement store starts the services of the parachain and finds a
+  // peer. The handle added after it must still receive statements.
+  const paraPlain = await rpc.addChain({
+    chainSpec: files.PARA_CHAIN_SPEC,
+    potentialRelayChains: [relay],
+  });
+  const peeredDeadline = Date.now() + 120_000;
+  while ((await rpc.sendRpcAndWait(paraPlain, "system_health")).peers === 0) {
+    if (Date.now() >= peeredDeadline) throw new Error("the plain parachain handle found no peer");
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  report("addChain parachain without statementStore, peered", true);
+
   const para = await rpc.addChain({
     chainSpec: files.PARA_CHAIN_SPEC,
     statementStore: {},
@@ -151,6 +164,14 @@ export default async function statementStoreReception(ctx) {
     `stmt_B first=${firstBms}ms count=${countB} | ` +
     `other first=${firstOtherMs}ms count=${countOther}`;
   report("reception: stmt_A received exactly once, stmt_B never, no stray statements", ok, detail);
+
+  const { metrics } = await rpc.sendRpcAndWait(para, "sudo_unstable_metrics", [], 30_000);
+  const received = metrics.find((m) => m.name === "statementsReceivedTotal")?.entries[0].value;
+  report(
+    "statementsReceivedTotal counts the received statements",
+    received >= countA && received >= 1,
+    `received=${received} countA=${countA}`,
+  );
 
   // `true` for an active subscription, `false` for one already gone or never issued.
   const unsubscribe = (id) => rpc.sendRpcAndWait(para, "statement_unsubscribeStatement", [id]);
