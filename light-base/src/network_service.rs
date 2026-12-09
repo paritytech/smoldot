@@ -4397,17 +4397,18 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                             }
                         }
                     }
-                    let reason = if task
+                    // A peer with addresses the platform can't connect to right now is retried
+                    // soon, since the platform may be able to again within moments.
+                    let (reason, ban_duration) = if task
                         .peering_strategy
                         .peer_addresses(&expected_peer_id)
                         .next()
                         .is_none()
                     {
-                        "no-address"
+                        ("no-address", Duration::from_secs(10))
                     } else {
-                        "no-address-connectable-now"
+                        ("no-address-connectable-now", Duration::from_secs(1))
                     };
-                    let ban_duration = Duration::from_secs(10);
                     for (&chain_id, what_happened) in task.peering_strategy.unassign_slots_and_ban(
                         &expected_peer_id,
                         task.platform.now() + ban_duration,
