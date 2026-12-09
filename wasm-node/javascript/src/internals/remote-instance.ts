@@ -84,23 +84,45 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
     const webTransportConnections = new Set<number>();
     let nextDeliveryId = 0;
     let pendingDeliveryBytes = 0;
-    const pendingDeliveries = new Map<number, { bytes: number, resolve: () => void }>();
+    const pendingDeliveries = new Map<number, {
+        bytes: number,
+        connectionId: number,
+        pausableStream?: number,
+        resolve: (resumed: void | Promise<void>) => void,
+    }>();
     const capacityWaiters = new Set<() => void>();
     const wakeCapacityWaiters = () => {
         for (const wake of Array.from(capacityWaiters)) wake();
         capacityWaiters.clear();
     };
-    const deliver = async (message: ClientToServer & { connectionId: number }, bytes = 0) => {
+    // Reads of WebTransport streams that the worker has paused, by connection and stream.
+    const pausedReads = new Map<number, Map<number, () => void>>();
+    const resumeReads = (connectionId?: number, streamId?: number) => {
+        for (const [id, streams] of Array.from(pausedReads)) {
+            if (connectionId !== undefined && id !== connectionId)
+                continue;
+            for (const [sid, resume] of Array.from(streams)) {
+                if (streamId !== undefined && sid !== streamId)
+                    continue;
+                streams.delete(sid);
+                resume();
+            }
+            if (streams.size === 0)
+                pausedReads.delete(id);
+        }
+    };
+    const deliver = async (message: ClientToServer & { connectionId: number }, bytes = 0, pausableStream?: number) => {
         if (bytes > 65536) throw new Error('WebTransport delivery chunk exceeds limit');
-        // Acknowledgement means delivered (or discarded) by the worker, not consumed
-        // by the Rust protocol. Rust independently bounds retained receive data.
+        // Acknowledgement means delivered (or discarded) by the worker, not consumed by the
+        // Rust protocol. If Rust has paused the stream, the returned promise also waits until
+        // the worker allows reading it again.
         while (webTransportConnections.has(message.connectionId) &&
             (pendingDeliveries.size >= 256 || pendingDeliveryBytes + bytes > 4 * 1024 * 1024))
             await new Promise<void>(resolve => capacityWaiters.add(resolve));
         if (!webTransportConnections.has(message.connectionId)) return;
         const deliveryId = nextDeliveryId++;
         await new Promise<void>(resolve => {
-            pendingDeliveries.set(deliveryId, { bytes, resolve });
+            pendingDeliveries.set(deliveryId, { bytes, connectionId: message.connectionId, pausableStream, resolve });
             pendingDeliveryBytes += bytes;
             portToServer.postMessage({ ...message, deliveryId });
         });
@@ -116,9 +138,21 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
                 if (delivery) {
                     pendingDeliveries.delete(message.deliveryId);
                     pendingDeliveryBytes -= delivery.bytes;
-                    delivery.resolve();
+                    // Registered here, before the worker's `stream-resume` can arrive.
+                    const stream = delivery.pausableStream;
+                    if (message.readPaused && stream !== undefined && webTransportConnections.has(delivery.connectionId)) {
+                        const streams = pausedReads.get(delivery.connectionId) ?? new Map<number, () => void>();
+                        pausedReads.set(delivery.connectionId, streams);
+                        delivery.resolve(new Promise<void>(resolve => { streams.set(stream, resolve); }));
+                    } else {
+                        delivery.resolve();
+                    }
                     wakeCapacityWaiters();
                 }
+                return;
+            }
+            case 'stream-resume': {
+                resumeReads(message.connectionId, message.streamId);
                 return;
             }
             case "wasm-panic":
@@ -127,6 +161,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
                 for (const delivery of Array.from(pendingDeliveries.values())) delivery.resolve();
                 pendingDeliveries.clear();
                 pendingDeliveryBytes = 0;
+                resumeReads();
                 wakeCapacityWaiters();
                 portToServer.close();
                 initialPort.close();
@@ -150,6 +185,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
             }
             case "connection-reset": {
                 webTransportConnections.delete(message.connectionId);
+                resumeReads(message.connectionId);
                 wakeCapacityWaiters();
                 // The connection might have been reset locally in the past.
                 if (!state.connections.has(message.connectionId))
@@ -164,6 +200,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
                 break;
             }
             case "connection-stream-reset": {
+                resumeReads(message.connectionId, message.streamId);
                 // The connection might have been reset locally in the past.
                 const connection = state.connections.get(message.connectionId);
                 if (!connection)
@@ -245,6 +282,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
 
         connectionReset(connectionId, message) {
             webTransportConnections.delete(connectionId);
+            resumeReads(connectionId);
             wakeCapacityWaiters();
             state.connections.delete(connectionId);
             const msg: ClientToServer = { ty: "connection-reset", connectionId, message };
@@ -257,8 +295,12 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
         },
 
         streamMessage(connectionId, message, streamId) {
-            const msg: ClientToServer = { ty: "stream-message", connectionId, message, streamId };
-            if (webTransportConnections.has(connectionId)) return deliver(msg, message.length);
+            // Posting a view clones its whole buffer, and the caller may reuse that buffer.
+            const bytes = message.byteOffset === 0 && message.byteLength === message.buffer.byteLength
+                ? message
+                : message.slice();
+            const msg: ClientToServer = { ty: "stream-message", connectionId, message: bytes, streamId };
+            if (webTransportConnections.has(connectionId)) return deliver(msg, message.length, streamId);
             return portToServer.postMessage(msg);
         },
 
@@ -277,7 +319,13 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
             portToServer.postMessage(msg);
         },
 
+        streamSendClosed(connectionId, streamId) {
+            const msg: ClientToServer = { ty: "stream-send-closed", connectionId, streamId };
+            portToServer.postMessage(msg);
+        },
+
         streamReset(connectionId, streamId, message, code) {
+            resumeReads(connectionId, streamId);
             const connection = state.connections.get(connectionId)!;
             if (connection.ty === "multi-stream")
                 connection.liveStreams.delete(streamId);
@@ -460,8 +508,8 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
                 // checked above, matters.
                 if (connection.ty === "multi-stream" && !connection.liveStreams.has(message.streamId!))
                     return;
-                state.instance!.streamMessage(message.connectionId, message.message, message.streamId);
-                break;
+                // A promise means that Rust has paused reading the stream until it resolves.
+                return state.instance!.streamMessage(message.connectionId, message.message, message.streamId);
             }
             case "stream-opened": {
                 // The connection might have been reset locally in the past.
@@ -485,6 +533,12 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
                 state.instance!.streamWritableBytes(message.connectionId, message.numExtra, message.streamId);
                 break;
             }
+            case "stream-send-closed": {
+                const connection = state.connections.get(message.connectionId);
+                if (connection?.ty === "multi-stream" && connection.liveStreams.has(message.streamId))
+                    state.instance!.streamSendClosed(message.connectionId, message.streamId);
+                break;
+            }
             case "stream-reset": {
                 // The connection might have been reset locally in the past.
                 const connection = state.connections.get(message.connectionId);
@@ -503,13 +557,20 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
 
     portToClient.onmessage = (messageEvent) => {
         const message = messageEvent.data as ClientToServer;
+        let paused: Promise<void> | undefined;
         try {
-            handleMessage(message);
+            const result = handleMessage(message);
+            if (result instanceof Promise)
+                paused = result;
         } finally {
             if (message.deliveryId !== undefined) {
-                const ack: ServerToClient = { ty: 'transport-delivered', deliveryId: message.deliveryId };
+                const ack: ServerToClient = { ty: 'transport-delivered', deliveryId: message.deliveryId, ...(paused ? { readPaused: true } : {}) };
                 portToClient.postMessage(ack);
             }
+        }
+        if (paused && message.ty === "stream-message" && message.streamId !== undefined) {
+            const resume: ServerToClient = { ty: 'stream-resume', connectionId: message.connectionId, streamId: message.streamId };
+            void paused.then(() => portToClient.postMessage(resume));
         }
     };
 
@@ -530,7 +591,8 @@ type InitialMessage = {
 };
 
 type ServerToClient = Exclude<instance.Event, { ty: "json-rpc-responses-non-empty", chainId: number }> |
-{ ty: 'transport-delivered', deliveryId: number } |
+{ ty: 'transport-delivered', deliveryId: number, readPaused?: boolean } |
+{ ty: 'stream-resume', connectionId: number, streamId: number } |
 { ty: "json-rpc-response", chainId: number, response: string };
 
 type ClientToServer = { deliveryId?: number } & (
@@ -544,4 +606,5 @@ type ClientToServer = { deliveryId?: number } & (
     { ty: "stream-message", connectionId: number, streamId?: number, message: Uint8Array } |
     { ty: "stream-opened", connectionId: number, streamId: number, direction: "inbound" | "outbound" } |
     { ty: "stream-writable-bytes", connectionId: number, streamId?: number, numExtra: number } |
+    { ty: "stream-send-closed", connectionId: number, streamId: number } |
     { ty: "stream-reset", connectionId: number, streamId: number, message: string, code?: number });

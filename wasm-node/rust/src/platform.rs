@@ -26,7 +26,7 @@ use smoldot_light::platform::{
 use alloc::{
     borrow::{Cow, ToOwned as _},
     boxed::Box,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     format,
     string::{String, ToString as _},
     vec::Vec,
@@ -371,18 +371,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
         );
         debug_assert!(_prev_value.is_none());
 
-        let _prev_value = lock.streams.insert(
-            (connection_id, None),
-            Stream {
-                retained_bytes: 0,
-                reset: None,
-                read_closed: false,
-                messages_queue: VecDeque::with_capacity(8),
-                messages_queue_total_size: 0,
-                something_happened: event_listener::Event::new(),
-                writable_bytes_extra: 0,
-            },
-        );
+        let _prev_value = lock.streams.insert((connection_id, None), Stream::new());
         debug_assert!(_prev_value.is_none());
 
         future::ready(StreamWrapper {
@@ -392,9 +381,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             read_closed: false,
             inner_expected_incoming_bytes: Some(1),
             is_reset: None,
-            writable_bytes: 0,
             write_closable,
-            write_closed: false,
             when_wake_up: None,
         })
     }
@@ -581,9 +568,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
                     read_closed: false,
                     inner_expected_incoming_bytes: Some(1),
                     is_reset: None,
-                    writable_bytes: 0,
                     write_closable,
-                    write_closed: false,
                     when_wake_up: None,
                 },
                 direction,
@@ -626,7 +611,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             }
 
             loop {
-                let listener = {
+                let (listener, resume_reading) = {
                     let mut lock = STATE.try_lock().unwrap();
                     let stream_inner = lock
                         .streams
@@ -635,9 +620,6 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
 
                     if let Some(error) = &stream_inner.reset {
                         stream.is_reset = Some(error.clone());
-                        stream_inner.retained_bytes = stream_inner
-                            .retained_bytes
-                            .saturating_sub(stream.read_buffer.len());
                         stream.read_buffer = Vec::new();
                         return;
                     }
@@ -647,21 +629,27 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
                         stream.inner_expected_incoming_bytes,
                         &mut stream.read_closed,
                     );
+                    let resume_reading = stream_inner.update_read_window(
+                        stream.read_buffer.len(),
+                        stream.inner_expected_incoming_bytes,
+                    );
+                    shall_return |= mem::take(&mut stream_inner.writability_changed);
 
-                    if stream_inner.writable_bytes_extra != 0 {
-                        // As documented, the number of writable bytes must never become
-                        // exceedingly large (a few megabytes). As such, this can't overflow
-                        // unless there is a bug on the JavaScript side.
-                        stream.writable_bytes += stream_inner.writable_bytes_extra;
-                        stream_inner.writable_bytes_extra = 0;
-                        shall_return = true;
-                    }
+                    let listener =
+                        (!shall_return).then(|| stream_inner.something_happened.listen());
+                    (listener, resume_reading)
+                };
 
-                    if shall_return {
-                        return;
-                    }
+                // `STATE` is unlocked at this point, as for the other calls into the host.
+                if resume_reading {
+                    bindings::stream_resume_reading(
+                        stream.connection_id,
+                        stream.stream_id.unwrap_or(0),
+                    );
+                }
 
-                    stream_inner.something_happened.listen()
+                let Some(listener) = listener else {
+                    return;
                 };
 
                 let timer_stop = async move {
@@ -696,6 +684,15 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             return Err(error.clone());
         }
 
+        let write_bytes_queueable = {
+            let mut lock = STATE.try_lock().unwrap();
+            let inner = lock
+                .streams
+                .get_mut(&(stream.connection_id, stream.stream_id))
+                .unwrap();
+            inner.writability_changed = false;
+            inner.writable_bytes
+        };
         Ok(ReadWriteAccess {
             read_write: read_write::ReadWrite {
                 now: Duration::from_micros(bindings::monotonic_clock_us()),
@@ -704,11 +701,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
                 read_bytes: 0,
                 write_buffers: Vec::new(),
                 write_bytes_queued: 0,
-                write_bytes_queueable: if !stream.write_closed {
-                    Some(stream.writable_bytes)
-                } else {
-                    None
-                },
+                write_bytes_queueable,
                 wake_up_after: None,
             },
             stream,
@@ -744,17 +737,13 @@ impl<'a> Drop for ReadWriteAccess<'a> {
             .get_mut(&(self.stream.connection_id, self.stream.stream_id))
             .unwrap();
 
-        stream_inner.retained_bytes = stream_inner
-            .retained_bytes
-            .saturating_sub(self.read_write.read_bytes);
-
+        // After a read makes progress, enough bytes for the next read may already be buffered.
+        // A paused host reader won't deliver another network event to wake the protocol.
         if (self.read_write.read_bytes != 0
             && self
                 .read_write
                 .expected_incoming_bytes
-                .map_or(false, |expected| {
-                    expected >= self.read_write.incoming_buffer.len()
-                }))
+                .is_some_and(|expected| expected <= self.read_write.incoming_buffer.len()))
             || (self.read_write.write_bytes_queued != 0
                 && self.read_write.write_bytes_queueable.is_some())
         {
@@ -778,7 +767,10 @@ impl<'a> Drop for ReadWriteAccess<'a> {
 
         self.stream.inner_expected_incoming_bytes = self.read_write.expected_incoming_bytes;
 
-        if !self.read_write.write_buffers.is_empty() && stream_inner.reset.is_none() {
+        if !self.read_write.write_buffers.is_empty()
+            && stream_inner.reset.is_none()
+            && let Some(writable_bytes) = &mut stream_inner.writable_bytes
+        {
             let mut io_vectors = Vec::with_capacity(self.read_write.write_buffers.len());
             let mut total_length = 0;
 
@@ -790,8 +782,8 @@ impl<'a> Drop for ReadWriteAccess<'a> {
                 total_length += buffer.len();
             }
 
-            assert!(total_length <= self.stream.writable_bytes);
-            self.stream.writable_bytes -= total_length;
+            assert!(total_length <= *writable_bytes);
+            *writable_bytes -= total_length;
 
             // `unwrap()` is ok as there's no way that `buffer.len()` doesn't fit in a `u64`.
             TOTAL_BYTES_SENT.fetch_add(u64::try_from(total_length).unwrap(), Ordering::Relaxed);
@@ -806,15 +798,15 @@ impl<'a> Drop for ReadWriteAccess<'a> {
             self.read_write.write_buffers.clear();
         }
 
-        if self.read_write.write_bytes_queueable.is_none() && !self.stream.write_closed {
-            if stream_inner.reset.is_none() && self.stream.write_closable {
-                bindings::stream_send_close(
-                    self.stream.connection_id,
-                    self.stream.stream_id.unwrap_or(0),
-                );
-            }
-
-            self.stream.write_closed = true;
+        if self.read_write.write_bytes_queueable.is_none()
+            && stream_inner.writable_bytes.take().is_some()
+            && stream_inner.reset.is_none()
+            && self.stream.write_closable
+        {
+            bindings::stream_send_close(
+                self.stream.connection_id,
+                self.stream.stream_id.unwrap_or(0),
+            );
         }
     }
 }
@@ -827,9 +819,7 @@ pub(crate) struct StreamWrapper {
     inner_expected_incoming_bytes: Option<usize>,
     /// `Some` if the remote has reset the stream and `update_stream` has since then been called.
     is_reset: Option<StreamError>,
-    writable_bytes: usize,
     write_closable: bool,
-    write_closed: bool,
     /// The stream should wake up after this delay.
     when_wake_up: Option<Delay>,
 }
@@ -856,8 +846,10 @@ impl Drop for StreamWrapper {
             }
             ConnectionInner::MultiStream {
                 connection_handles_alive,
+                inbound_webtransport_streams,
                 ..
             } => {
+                inbound_webtransport_streams.remove(&self.stream_id.unwrap());
                 if removed_stream.reset.is_none() {
                     bindings::connection_stream_reset(self.connection_id, self.stream_id.unwrap());
                 }
@@ -909,8 +901,13 @@ impl Drop for MultiStreamWrapper {
         let pending = match &mut connection.inner {
             ConnectionInner::MultiStream {
                 opened_substreams_to_pick_up,
+                inbound_webtransport_streams,
                 ..
-            } => mem::take(opened_substreams_to_pick_up),
+            } => {
+                // This connection no longer accepts new streams.
+                inbound_webtransport_streams.clear();
+                mem::take(opened_substreams_to_pick_up)
+            }
             _ => VecDeque::new(),
         };
         let (remove_connection, reset_connection) = match &mut connection.inner {
@@ -973,8 +970,8 @@ pub(crate) struct StreamError {
 }
 
 impl smoldot_light::platform::StreamError for StreamError {
-    /// For WebTransport, this is the stream error code of `RESET_STREAM` or `STOP_SENDING`.
-    /// Some browsers don't report it, in which case this returns `None`.
+    /// For WebTransport, this is the stream error code of `RESET_STREAM`. Some browsers don't
+    /// report it, in which case this returns `None`.
     fn remote_reset_code(&self) -> Option<u32> {
         self.code
     }
@@ -1017,9 +1014,39 @@ struct Connection {
     something_happened: event_listener::Event,
 }
 
+impl Connection {
+    /// Reserves a slot for a peer-opened WebTransport stream and queues accepted streams
+    /// for the next call to `next_substream`.
+    fn queue_opened_substream(&mut self, stream_id: u32, direction: SubstreamDirection) -> bool {
+        // Stream handles can outlive the connection handle that accepts new streams.
+        if !self.accept_substreams {
+            return false;
+        }
+        let ConnectionInner::MultiStream {
+            opened_substreams_to_pick_up,
+            inbound_webtransport_streams,
+            handshake_info: Some(_),
+            ..
+        } = &mut self.inner
+        else {
+            unreachable!();
+        };
+        if self.webtransport && matches!(direction, SubstreamDirection::Inbound) {
+            if inbound_webtransport_streams.len() >= 64 {
+                return false;
+            }
+            inbound_webtransport_streams.insert(stream_id);
+        }
+        opened_substreams_to_pick_up.push_back((stream_id, direction));
+        self.something_happened.notify(usize::MAX);
+        true
+    }
+}
+
 fn initial_multistream_state(webtransport: bool) -> ConnectionInner {
     ConnectionInner::MultiStream {
         opened_substreams_to_pick_up: VecDeque::new(),
+        inbound_webtransport_streams: BTreeSet::new(),
         connection_handles_alive: 1,
         handshake_info: webtransport.then_some(MultiStreamHandshakeInfo::WebTransport),
     }
@@ -1032,6 +1059,8 @@ enum ConnectionInner {
         /// but that haven't been reported through
         /// [`smoldot_light::platform::PlatformRef::next_substream`] yet.
         opened_substreams_to_pick_up: VecDeque<(u32, SubstreamDirection)>,
+        /// Peer-opened WebTransport streams, including ones waiting to be picked up.
+        inbound_webtransport_streams: BTreeSet<u32>,
         /// Number of objects (connections and streams) in the [`PlatformRef`] API that reference
         /// this connection. If it switches from 1 to 0, the connection must be removed.
         connection_handles_alive: u32,
@@ -1050,15 +1079,19 @@ enum ConnectionInner {
 }
 
 struct Stream {
-    /// Includes bytes moved into `StreamWrapper` until the protocol consumes them.
-    retained_bytes: usize,
     /// Remote FIN received. Queued bytes remain readable before EOF.
     read_closed: bool,
+    /// WebTransport only: the host has been asked to stop reading the stream until
+    /// [`bindings::stream_resume_reading`] is called.
+    read_paused: bool,
+    /// Byte allowance for the WebTransport queue after accounting for the wrapper's unread data.
+    queue_byte_limit: usize,
     /// Error that reset the stream or its connection, if any.
     reset: Option<StreamError>,
-    /// Sum of the writable bytes reported through [`bindings::stream_writable_bytes`] that
-    /// haven't been processed yet in a call to `update_stream`.
-    writable_bytes_extra: usize,
+    /// Remaining send credit. Either the protocol or a WebTransport `STOP_SENDING` can close it.
+    writable_bytes: Option<usize>,
+    /// Wakes the protocol when credit arrives or the peer closes the send half.
+    writability_changed: bool,
     /// List of messages received through [`bindings::stream_message`]. Must never contain
     /// empty messages.
     messages_queue: VecDeque<Box<[u8]>>,
@@ -1069,26 +1102,62 @@ struct Stream {
     something_happened: event_listener::Event,
 }
 
-fn webtransport_receive_available<'a>(
-    streams: impl Iterator<Item = &'a Stream>,
-    incoming: usize,
-) -> bool {
-    let (bytes, events) = streams.fold((0usize, 0usize), |(bytes, events), stream| {
-        (
-            bytes.saturating_add(stream.retained_bytes),
-            events.saturating_add(stream.messages_queue.len()),
-        )
-    });
-    incoming <= 65536 && incoming <= (4 * 1024 * 1024usize).saturating_sub(bytes) && events < 4096
-}
+/// Size of the host's reads of a WebTransport stream, and so the largest message it delivers.
+const WEBTRANSPORT_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Pause threshold for unsolicited read-ahead, including unread bytes in the wrapper.
+/// The last read can cross the threshold. The protocol may request a larger frame.
+const WEBTRANSPORT_PAUSE_BYTES: usize = 64 * 1024;
+const WEBTRANSPORT_PAUSE_MESSAGES: usize = 64;
 
 impl Stream {
+    fn new() -> Self {
+        Self {
+            read_closed: false,
+            read_paused: false,
+            queue_byte_limit: WEBTRANSPORT_PAUSE_BYTES,
+            reset: None,
+            writable_bytes: Some(0),
+            writability_changed: false,
+            messages_queue: VecDeque::with_capacity(8),
+            messages_queue_total_size: 0,
+            something_happened: event_listener::Event::new(),
+        }
+    }
+
     fn discard_received(&mut self) {
-        self.retained_bytes = self
-            .retained_bytes
-            .saturating_sub(self.messages_queue_total_size);
         self.messages_queue = VecDeque::new();
         self.messages_queue_total_size = 0;
+        // A reset stream is never read again.
+        self.read_paused = false;
+    }
+
+    fn webtransport_queue_full(&self) -> bool {
+        self.messages_queue_total_size >= self.queue_byte_limit
+            || self.messages_queue.len() >= WEBTRANSPORT_PAUSE_MESSAGES
+    }
+
+    /// Queues a received WebTransport message. Returns `true` if the host must stop reading.
+    fn queue_webtransport_message(&mut self, message: Box<[u8]>) -> bool {
+        self.messages_queue_total_size += message.len();
+        self.messages_queue.push_back(message);
+        self.read_paused = self.webtransport_queue_full();
+        self.read_paused
+    }
+
+    /// Moving bytes into the wrapper doesn't consume them. Allow enough room for an explicitly
+    /// requested frame, while applying the usual pause threshold to the queue.
+    /// Returns `true` if the host should resume a previously paused reader.
+    fn update_read_window(&mut self, buffered: usize, expected: Option<usize>) -> bool {
+        self.queue_byte_limit = WEBTRANSPORT_PAUSE_BYTES
+            .max(expected.unwrap_or(0))
+            .saturating_sub(buffered)
+            .min(WEBTRANSPORT_PAUSE_BYTES);
+        if !self.read_paused || self.webtransport_queue_full() {
+            return false;
+        }
+        self.read_paused = false;
+        true
     }
     fn update_read_buffer(
         &mut self,
@@ -1119,7 +1188,10 @@ pub(crate) fn connection_multi_stream_set_handshake_info(
     connection_id: u32,
     handshake_ty: Box<[u8]>,
 ) {
+    // On invalid metadata, the host is told to close the connection before it is marked as
+    // reset, so that it stops calling back into a connection that Rust no longer uses.
     let Some(handshake_info) = decode_multistream_handshake_info(&handshake_ty) else {
+        bindings::reset_connection(connection_id);
         connection_reset(
             connection_id,
             Box::from(&b"Invalid multistream metadata"[..]),
@@ -1131,6 +1203,7 @@ pub(crate) fn connection_multi_stream_set_handshake_info(
     let connection = lock.connections.get_mut(&connection_id).unwrap();
     if connection.webtransport != matches!(handshake_info, MultiStreamHandshakeInfo::WebTransport) {
         drop(lock);
+        bindings::reset_connection(connection_id);
         connection_reset(
             connection_id,
             Box::from(&b"Mismatched multistream metadata"[..]),
@@ -1184,11 +1257,30 @@ pub(crate) fn stream_writable_bytes(connection_id: u32, stream_id: u32, bytes: u
 
     // As documented, the number of writable bytes must never become exceedingly large (a few
     // megabytes). As such, this can't overflow unless there is a bug on the JavaScript side.
-    stream.writable_bytes_extra += usize::try_from(bytes).unwrap();
-    stream.something_happened.notify(usize::MAX);
+    if let Some(credit) = &mut stream.writable_bytes
+        && bytes != 0
+    {
+        *credit += usize::try_from(bytes).unwrap();
+        stream.writability_changed = true;
+        stream.something_happened.notify(usize::MAX);
+    }
 }
 
-pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u8]>) {
+pub(crate) fn stream_send_closed(connection_id: u32, stream_id: u32) {
+    let mut lock = STATE.try_lock().unwrap();
+    let stream = lock
+        .streams
+        .get_mut(&(connection_id, Some(stream_id)))
+        .unwrap();
+    if stream.writable_bytes.take().is_some() {
+        stream.writability_changed = true;
+        stream.something_happened.notify(usize::MAX);
+    }
+}
+
+/// Returns `true` if the host must stop reading the stream until
+/// [`bindings::stream_resume_reading`] is called. Only WebTransport streams are ever paused.
+pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u8]>) -> bool {
     let mut lock = STATE.try_lock().unwrap();
 
     let connection = lock.connections.get_mut(&connection_id).unwrap();
@@ -1202,14 +1294,6 @@ pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u
         ConnectionInner::Reset { .. } => unreachable!(),
     };
 
-    let over_budget = webtransport
-        && !message.is_empty()
-        && !webtransport_receive_available(
-            lock.streams
-                .range((connection_id, Some(u32::MIN))..=(connection_id, Some(u32::MAX)))
-                .map(|(_, stream)| stream),
-            message.len(),
-        );
     let stream = lock
         .streams
         .get_mut(&(connection_id, actual_stream_id))
@@ -1224,11 +1308,30 @@ pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u
             stream.read_closed = true;
             stream.something_happened.notify(usize::MAX);
         }
-        return;
+        return false;
     }
 
-    if webtransport && stream.read_closed {
-        return;
+    if webtransport {
+        if stream.read_closed {
+            return false;
+        }
+
+        // A host that stops reading when asked to never delivers more than one read past the
+        // pause threshold, so this only catches a host that ignores the pause.
+        if stream.read_paused || message.len() > WEBTRANSPORT_MAX_MESSAGE_BYTES {
+            stream.reset = Some(StreamError {
+                message: "WebTransport receive buffer limit exceeded".into(),
+                code: None,
+            });
+            stream.discard_received();
+            stream.something_happened.notify(usize::MAX);
+            bindings::connection_stream_reset(connection_id, stream_id);
+            return false;
+        }
+
+        let pause = stream.queue_webtransport_message(message);
+        stream.something_happened.notify(usize::MAX);
+        return pause;
     }
 
     // There is unfortunately no way to instruct the browser to back-pressure connections to
@@ -1254,89 +1357,35 @@ pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u
     //
     // See <https://github.com/smol-dot/smoldot/issues/109>.
     // TODO: do this properly eventually ^
-    if stream.messages_queue_total_size >= 25 * 1024 * 1024 || over_budget {
-        if webtransport {
-            stream.reset = Some(StreamError {
-                message: "WebTransport receive buffer limit exceeded".into(),
-                code: None,
-            });
-            stream.discard_received();
-            stream.something_happened.notify(usize::MAX);
-            bindings::connection_stream_reset(connection_id, stream_id);
-        }
-        return;
+    if stream.messages_queue_total_size >= 25 * 1024 * 1024 {
+        return false;
     }
 
     stream.messages_queue_total_size += message.len();
-    stream.retained_bytes += message.len();
     stream.messages_queue.push_back(message);
     stream.something_happened.notify(usize::MAX);
+    false
 }
 
 pub(crate) fn connection_stream_opened(connection_id: u32, stream_id: u32, outbound: u32) {
     let mut lock = STATE.try_lock().unwrap();
-    if lock
-        .connections
-        .get(&connection_id)
-        .is_some_and(|connection| connection.webtransport)
-        && lock
-            .streams
-            .range((connection_id, Some(u32::MIN))..=(connection_id, Some(u32::MAX)))
-            .count()
-            >= 64
-    {
-        drop(lock);
-        bindings::reset_connection(connection_id);
-        connection_reset(
-            connection_id,
-            Box::from(&b"WebTransport stream admission limit reached"[..]),
-        );
-        return;
-    }
-    let lock = &mut *lock;
-
     let connection = lock.connections.get_mut(&connection_id).unwrap();
-    if !connection.accept_substreams {
-        // Existing streams can outlive the connection handle, but there is no receiver
-        // for newly opened streams anymore.
+    let direction = if outbound == 0 {
+        SubstreamDirection::Inbound
+    } else {
+        SubstreamDirection::Outbound
+    };
+    if !connection.queue_opened_substream(stream_id, direction) {
+        drop(lock);
         bindings::connection_stream_reset(connection_id, stream_id);
         return;
     }
-    if let ConnectionInner::MultiStream {
-        opened_substreams_to_pick_up,
-        handshake_info: Some(_),
-        ..
-    } = &mut connection.inner
+    if lock
+        .streams
+        .insert((connection_id, Some(stream_id)), Stream::new())
+        .is_some()
     {
-        let _prev_value = lock.streams.insert(
-            (connection_id, Some(stream_id)),
-            Stream {
-                retained_bytes: 0,
-                reset: None,
-                read_closed: false,
-                messages_queue: VecDeque::with_capacity(8),
-                messages_queue_total_size: 0,
-                something_happened: event_listener::Event::new(),
-                writable_bytes_extra: 0,
-            },
-        );
-
-        if _prev_value.is_some() {
-            panic!("same stream_id used multiple times in connection_stream_opened")
-        }
-
-        opened_substreams_to_pick_up.push_back((
-            stream_id,
-            if outbound != 0 {
-                SubstreamDirection::Outbound
-            } else {
-                SubstreamDirection::Inbound
-            },
-        ));
-
-        connection.something_happened.notify(usize::MAX);
-    } else {
-        panic!()
+        panic!("same stream_id used multiple times in connection_stream_opened")
     }
 }
 
@@ -1462,12 +1511,11 @@ mod webtransport_tests {
     #[test]
     fn buffered_bytes_precede_fin_and_fin_wakes_once() {
         let mut stream = Stream {
-            retained_bytes: 6,
             read_closed: true,
-            writable_bytes_extra: 42,
+            writable_bytes: Some(42),
             messages_queue: VecDeque::from([Box::from(&b"abc"[..]), Box::from(&b"def"[..])]),
             messages_queue_total_size: 6,
-            ..empty_stream()
+            ..Stream::new()
         };
         let mut buffer = Vec::new();
         let mut eof = false;
@@ -1478,66 +1526,69 @@ mod webtransport_tests {
         assert_eq!(buffer, b"abcdef");
         assert!(eof);
         assert_eq!(stream.messages_queue_total_size, 0);
-        assert_eq!(stream.writable_bytes_extra, 42);
+        assert_eq!(stream.writable_bytes, Some(42));
         assert!(stream.reset.is_none());
         assert!(!stream.update_read_buffer(&mut buffer, Some(100), &mut eof));
     }
 
-    fn empty_stream() -> Stream {
-        Stream {
-            retained_bytes: 0,
-            read_closed: false,
-            reset: None,
-            writable_bytes_extra: 0,
-            messages_queue: VecDeque::new(),
-            messages_queue_total_size: 0,
-            something_happened: event_listener::Event::new(),
-        }
+    fn full_read() -> Box<[u8]> {
+        vec![0; WEBTRANSPORT_MAX_MESSAGE_BYTES].into_boxed_slice()
     }
 
     #[test]
-    fn aggregate_receive_budget_includes_wrapper_buffers() {
-        let mut streams = [empty_stream(), empty_stream()];
-        streams[0].retained_bytes = 2 * 1024 * 1024;
-        streams[1].retained_bytes = 2 * 1024 * 1024;
-        assert!(!webtransport_receive_available(streams.iter(), 1));
-        streams[0].retained_bytes -= 65536;
-        assert!(webtransport_receive_available(streams.iter(), 65536));
-        assert!(!webtransport_receive_available(streams.iter(), 65537));
-    }
+    fn unread_wrapper_bytes_keep_the_reader_paused_until_consumed() {
+        let mut stream = Stream::new();
+        assert!(stream.queue_webtransport_message(full_read()));
+        assert!(!stream.update_read_window(0, Some(1)));
 
-    #[test]
-    fn draining_messages_releases_event_budget_but_retains_bytes() {
-        let mut stream = empty_stream();
-        for _ in 0..4096 {
-            stream.messages_queue.push_back(Box::from(&b"x"[..]));
-        }
-        stream.retained_bytes = 4096;
-        stream.messages_queue_total_size = 4096;
-        assert!(!webtransport_receive_available(
-            core::iter::once(&stream),
-            1
-        ));
         let mut buffer = Vec::new();
-        let mut read_closed = false;
-        stream.update_read_buffer(&mut buffer, Some(8192), &mut read_closed);
-        assert_eq!(buffer.len(), 4096);
-        assert_eq!(stream.retained_bytes, 4096);
-        assert!(webtransport_receive_available(core::iter::once(&stream), 1));
+        stream.update_read_buffer(&mut buffer, Some(1), &mut false);
+        assert_eq!(buffer.len(), WEBTRANSPORT_MAX_MESSAGE_BYTES);
+        // Polling for writes without consuming bytes leaves the window full.
+        assert!(!stream.update_read_window(buffer.len(), Some(0)));
+        stream.update_read_buffer(&mut buffer, Some(0), &mut false);
+        assert!(!stream.update_read_window(buffer.len(), Some(0)));
+
+        buffer.pop();
+        assert!(stream.update_read_window(buffer.len(), Some(0)));
+        assert!(!stream.update_read_window(buffer.len(), Some(0)));
+        assert!(stream.queue_webtransport_message(Box::from(&b"x"[..])));
     }
 
     #[test]
-    fn discarding_messages_keeps_wrapper_bytes_accounted_for() {
-        let mut stream = Stream {
-            retained_bytes: 10,
-            messages_queue: VecDeque::from([Box::from(&b"abc"[..]), Box::from(&b"defg"[..])]),
-            messages_queue_total_size: 7,
-            ..empty_stream()
-        };
+    fn many_small_messages_pause_reading() {
+        let mut stream = Stream::new();
+        for _ in 1..WEBTRANSPORT_PAUSE_MESSAGES {
+            assert!(!stream.queue_webtransport_message(Box::from(&b"x"[..])));
+        }
+        assert!(stream.queue_webtransport_message(Box::from(&b"x"[..])));
+    }
+
+    #[test]
+    fn data_the_consumer_waits_for_never_holds_back_reading() {
+        // A consumer waiting for a frame larger than the pause threshold gets the whole queue
+        // on every update, so reading resumes until the frame is complete.
+        let frame = 5 * 1024 * 1024;
+        let mut stream = Stream::new();
+        let mut buffer = Vec::new();
+        while buffer.len() < frame {
+            while !stream.queue_webtransport_message(full_read()) {}
+            stream.update_read_buffer(&mut buffer, Some(frame), &mut false);
+            assert_eq!(
+                stream.update_read_window(buffer.len(), Some(frame)),
+                buffer.len() < frame
+            );
+        }
+    }
+
+    #[test]
+    fn discarding_received_data_frees_the_queue_without_resuming() {
+        let mut stream = Stream::new();
+        while !stream.queue_webtransport_message(full_read()) {}
         stream.discard_received();
-        assert_eq!(stream.retained_bytes, 3);
         assert_eq!(stream.messages_queue_total_size, 0);
         assert_eq!(stream.messages_queue.capacity(), 0);
+        assert!(!stream.update_read_window(0, Some(1)));
     }
 
     #[test]
@@ -1547,12 +1598,12 @@ mod webtransport_tests {
                 message: "peer reset".into(),
                 code: None,
             }),
-            ..empty_stream()
+            ..Stream::new()
         };
         let mut streams = BTreeMap::from([
-            ((7, Some(1)), empty_stream()),
+            ((7, Some(1)), Stream::new()),
             ((7, Some(2)), already_reset),
-            ((7, Some(3)), empty_stream()),
+            ((7, Some(3)), Stream::new()),
         ]);
         let pending = VecDeque::from([
             (1, SubstreamDirection::Inbound),
@@ -1566,12 +1617,28 @@ mod webtransport_tests {
     }
 
     #[test]
-    fn connection_reset_preserves_stream_reset_errors() {
+    fn only_inbound_streams_use_the_inbound_allowance() {
+        let mut connection = Connection {
+            accept_substreams: true,
+            webtransport: true,
+            inner: initial_multistream_state(true),
+            something_happened: event_listener::Event::new(),
+        };
+        for id in 0..64 {
+            assert!(connection.queue_opened_substream(id, SubstreamDirection::Outbound));
+            assert!(connection.queue_opened_substream(64 + id, SubstreamDirection::Inbound));
+        }
+        assert!(!connection.queue_opened_substream(128, SubstreamDirection::Inbound));
+        assert!(connection.queue_opened_substream(129, SubstreamDirection::Outbound));
+    }
+
+    #[test]
+    fn stopping_the_send_half_preserves_a_later_receive_reset() {
         for (stream_id, code) in [(1, Some(6)), (2, Some(u32::MAX)), (3, None)] {
             let key = (u32::MAX, Some(stream_id));
             {
                 let mut state = STATE.try_lock().unwrap();
-                state.streams.insert(key, empty_stream());
+                state.streams.insert(key, Stream::new());
                 state.connections.insert(
                     key.0,
                     Connection {
@@ -1581,6 +1648,24 @@ mod webtransport_tests {
                         something_happened: event_listener::Event::new(),
                     },
                 );
+            }
+            stream_writable_bytes(key.0, stream_id, 42);
+            {
+                let mut state = STATE.try_lock().unwrap();
+                let stream = state.streams.get_mut(&key).unwrap();
+                assert_eq!(stream.writable_bytes, Some(42));
+                stream.writability_changed = false;
+            }
+            stream_send_closed(key.0, stream_id);
+            // An in-flight credit notification cannot reopen the send half.
+            stream_writable_bytes(key.0, stream_id, 1);
+            {
+                let state = STATE.try_lock().unwrap();
+                let stream = state.streams.get(&key).unwrap();
+                assert!(stream.writability_changed);
+                assert_eq!(stream.writable_bytes, None);
+                assert!(!stream.read_closed);
+                assert!(stream.reset.is_none());
             }
             stream_reset(key.0, stream_id, Box::from(&b"reset by peer"[..]), code);
             connection_reset(key.0, Box::from(&b"session closed"[..]));

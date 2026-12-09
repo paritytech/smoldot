@@ -323,7 +323,7 @@ pub enum MultiStreamHandshakeInfo {
 pub trait StreamError: fmt::Display + fmt::Debug {
     /// Returns the application error code with which the remote reset the stream, if the
     /// transport has such codes and the platform knows it. For WebTransport, this is the code
-    /// of `RESET_STREAM` or `STOP_SENDING`.
+    /// of `RESET_STREAM`.
     ///
     /// Returns `None` if the stream failed for another reason, if the transport has no such
     /// codes, or if the platform doesn't know the code. The default implementation always

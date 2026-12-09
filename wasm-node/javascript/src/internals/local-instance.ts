@@ -147,6 +147,7 @@ export interface Instance {
     connectionMultiStreamSetHandshakeInfo: (connectionId: number, info: MultistreamHandshakeInfo) => void,
     connectionReset: (connectionId: number, message: string) => void,
     streamWritableBytes: (connectionId: number, numExtra: number, streamId?: number) => void,
+    streamSendClosed: (connectionId: number, streamId: number) => void,
     streamMessage: (connectionId: number, message: Uint8Array, streamId?: number) => void | Promise<void>,
     streamOpened: (connectionId: number, streamId: number, direction: 'inbound' | 'outbound') => void | Promise<void>,
     streamReset: (connectionId: number, streamId: number, message: string, code?: number) => void | Promise<void>,
@@ -165,8 +166,27 @@ export interface Instance {
  * isn't sanitized. In other words, you know what you're doing.
  */
 export async function startLocalInstance(config: Config, wasmModule: WebAssembly.Module, eventCallback: (event: Event) => void): Promise<Instance> {
-    // Track remote FIN and queued local FIN so a drop can let pending writes finish.
-    const webTransportConnections = new Map<number, { streams: Map<number, { readFin: boolean, writeFin: boolean }>, hasGracefulDrops: boolean }>();
+    // Track remote FIN and queued local FIN so a drop can let pending writes finish, and the
+    // reads that Rust has paused.
+    const webTransportConnections = new Map<number, {
+        streams: Map<number, { readFin: boolean, writeFin: boolean, resumeRead?: () => void }>,
+        hasGracefulDrops: boolean,
+    }>();
+    // Lets the paused reads of a stream, of a connection, or of all connections continue. A
+    // stream or connection that is going away must not leave its reader waiting forever.
+    const resumeReads = (connectionId?: number, streamId?: number) => {
+        for (const [id, connection] of Array.from(webTransportConnections)) {
+            if (connectionId !== undefined && id !== connectionId)
+                continue;
+            for (const [sid, stream] of Array.from(connection.streams)) {
+                if (streamId !== undefined && sid !== streamId)
+                    continue;
+                const resume = stream.resumeRead;
+                stream.resumeRead = undefined;
+                resume?.();
+            }
+        }
+    };
     const state: {
         // Null before initialization and after a panic.
         instance: SmoldotWasmInstance | null,
@@ -449,6 +469,7 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         reset_connection: (connectionId: number) => {
             const connection = webTransportConnections.get(connectionId);
             const graceful = !!connection && connection.hasGracefulDrops && connection.streams.size === 0;
+            resumeReads(connectionId);
             webTransportConnections.delete(connectionId);
             eventCallback({ ty: "connection-reset", connectionId, ...(graceful ? { graceful } : {}) });
         },
@@ -463,6 +484,7 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
             const connection = webTransportConnections.get(connectionId);
             const stream = connection?.streams.get(streamId);
             const graceful = !!stream && stream.readFin && stream.writeFin;
+            resumeReads(connectionId, streamId);
             connection?.streams.delete(streamId);
             if (connection && graceful) connection.hasGracefulDrops = true;
             eventCallback({ ty: "connection-stream-reset", connectionId, streamId, ...(graceful ? { graceful } : {}) });
@@ -493,6 +515,11 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
             if (stream) stream.writeFin = true;
             // TODO: docs says the streamId is provided only for multi-stream connections, but here it's always provided
             eventCallback({ ty: "stream-send-close", connectionId, streamId });
+        },
+
+        // Called when the host may read again a WebTransport stream that Rust has paused.
+        stream_resume_reading: (connectionId: number, streamId: number) => {
+            resumeReads(connectionId, streamId);
         },
 
         current_task_entered: (ptr: number, len: number) => {
@@ -533,6 +560,7 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
     state.onShutdownExecutorOrWasmPanic = () => {
         stopRequested = true;
         interruptWait();
+        resumeReads();
     };
     const stopped = () => new Promise<"stop">((resolve) => {
         if (stopRequested)
@@ -731,6 +759,7 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         },
 
         connectionReset: (connectionId: number, message: string) => {
+            resumeReads(connectionId);
             webTransportConnections.delete(connectionId);
             if (!state.instance)
                 return;
@@ -749,14 +778,22 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
             );
         },
 
+        streamSendClosed: (connectionId, streamId) => {
+            state.instance?.exports.stream_send_closed(connectionId, streamId);
+        },
+
         streamMessage: (connectionId: number, message: Uint8Array, streamId?: number) => {
             const stream = webTransportConnections.get(connectionId)?.streams.get(streamId!);
             if (stream && message.length === 0) stream.readFin = true;
             if (!state.instance)
                 return;
             state.bufferIndices[0] = message;
-            state.instance.exports.stream_message(connectionId, streamId || 0, 0);
+            const pause = state.instance.exports.stream_message(connectionId, streamId || 0, 0);
             delete state.bufferIndices[0]
+            // Rust asks to stop reading this stream until it calls `stream_resume_reading`.
+            if (pause && stream)
+                return new Promise<void>(resolve => { stream.resumeRead = resolve; });
+            return;
         },
 
         streamOpened: (connectionId: number, streamId: number, direction: 'inbound' | 'outbound') => {
@@ -771,6 +808,7 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         },
 
         streamReset: (connectionId: number, streamId: number, message: string, code?: number) => {
+            resumeReads(connectionId, streamId);
             webTransportConnections.get(connectionId)?.streams.delete(streamId);
             if (!state.instance)
                 return;
@@ -802,7 +840,8 @@ interface SmoldotWasmExports extends WebAssembly.Exports {
     timer_finished: () => void,
     connection_multi_stream_set_handshake_info: (connectionId: number, handshakeTyBufferIndex: number) => void,
     stream_writable_bytes: (connectionId: number, streamId: number, numBytes: number) => void,
-    stream_message: (connectionId: number, streamId: number, bufferIndex: number) => void,
+    stream_send_closed: (connectionId: number, streamId: number) => void,
+    stream_message: (connectionId: number, streamId: number, bufferIndex: number) => number,
     connection_stream_opened: (connectionId: number, streamId: number, outbound: number) => void,
     connection_reset: (connectionId: number, bufferIndex: number) => void,
     stream_reset: (connectionId: number, streamId: number, bufferIndex: number, hasCode: number, code: number) => void,

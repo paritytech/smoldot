@@ -4,7 +4,7 @@
 
 ### Added
 
-- Add raw WebTransport connections to the browser platform, with pinned server certificates and independently closable stream directions. These connections have no libp2p handshake or framing. The light client does not dial them automatically, and Node.js and Deno do not support them.
+- Add raw WebTransport connections to the browser platform, with pinned server certificates and independently closable stream directions. These connections have no libp2p handshake or framing. The light client does not dial them automatically, and Node.js and Deno do not support them. The new `ClientOptions.forbidWebTransport` turns them off.
 - Add the `platform::StreamError` trait, which stream errors implement. Its `remote_reset_code` method returns the application error code with which the remote reset the stream, when the platform knows it, and defaults to `None`. The browser platform reports the codes of WebTransport resets when the browser does.
 
 ### Changed

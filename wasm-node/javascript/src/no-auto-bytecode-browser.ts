@@ -51,6 +51,9 @@ export function startWithBytecode(options: ClientOptionsWithBytecode): Client {
     if (typeof RTCPeerConnection === 'undefined')
         options.forbidWebRtc = true;
 
+    if (typeof WebTransport === 'undefined')
+        options.forbidWebTransport = true;
+
     // When in a secure context, browsers refuse to open non-secure WebSocket connections to
     // non-localhost. There is an exception if the page is localhost, in which case all connections
     // are allowed.
@@ -87,7 +90,6 @@ export function startWithBytecode(options: ClientOptionsWithBytecode): Client {
         },
         connect: (config) => {
             return connect(config)
-        },
-        forbidWebTransport: typeof WebTransport === 'undefined',
+        }
     })
 }

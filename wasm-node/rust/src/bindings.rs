@@ -272,8 +272,8 @@ unsafe extern "C" {
     ///
     /// For raw WebTransport, dropping a stream after remote FIN and `stream_send_close`
     /// retires its identifier immediately, but the host must finish the queued writes and
-    /// local FIN without further callbacks. A final connection drop likewise waits for these
-    /// retiring streams, with a bounded drain timeout, before releasing the host session.
+    /// local FIN without further callbacks, within the host's drain budget and timeout. A
+    /// final connection drop waits for these retiring streams before releasing the host session.
     ///
     /// Must never be called if [`stream_reset`] has been called on that object in the past.
     ///
@@ -319,6 +319,12 @@ unsafe extern "C" {
     /// the stream itself must currently be in the `Open` state. See the documentation of
     /// [`connection_new`] for details.
     pub safe fn stream_send_close(connection_id: u32, stream_id: u32);
+
+    /// Allows the host to read again a WebTransport stream for which [`stream_message`] returned
+    /// `1`. Until then, the host must not report more data on that stream.
+    ///
+    /// Never called for a stream or connection that has been reset.
+    pub safe fn stream_resume_reading(connection_id: u32, stream_id: u32);
 
     /// Called when the Wasm execution enters the context of a certain task. This is useful for
     /// debugging purposes.
@@ -557,10 +563,18 @@ pub extern "C" fn connection_multi_stream_set_handshake_info(
 /// If `connection_id` is a multi-stream connection, then `stream_id` corresponds to the stream
 /// on which the data was received, as was provided to [`connection_stream_opened`].
 ///
+/// Returns `1` if the host must stop reading the stream until [`stream_resume_reading`] is
+/// called for it, and `0` otherwise. Only WebTransport streams are ever paused. A WebTransport
+/// message must not be larger than 64 KiB.
+///
 /// See also [`connection_new`].
 #[unsafe(no_mangle)]
-pub extern "C" fn stream_message(connection_id: u32, stream_id: u32, buffer_index: u32) {
-    crate::platform::stream_message(connection_id, stream_id, get_buffer(buffer_index));
+pub extern "C" fn stream_message(connection_id: u32, stream_id: u32, buffer_index: u32) -> u32 {
+    u32::from(crate::platform::stream_message(
+        connection_id,
+        stream_id,
+        get_buffer(buffer_index),
+    ))
 }
 
 /// Notify that extra bytes can be written onto the stream. The connection associated with that
@@ -576,6 +590,13 @@ pub extern "C" fn stream_message(connection_id: u32, stream_id: u32, buffer_inde
 #[unsafe(no_mangle)]
 pub extern "C" fn stream_writable_bytes(connection_id: u32, stream_id: u32, num_bytes: u32) {
     crate::platform::stream_writable_bytes(connection_id, stream_id, num_bytes);
+}
+
+/// Notify that the peer stopped receiving on a WebTransport stream (`STOP_SENDING`). Revokes
+/// all remaining send credit. The host can still deliver data, FIN or a receive-side reset.
+#[unsafe(no_mangle)]
+pub extern "C" fn stream_send_closed(connection_id: u32, stream_id: u32) {
+    crate::platform::stream_send_closed(connection_id, stream_id);
 }
 
 /// Called by the JavaScript code when the given multi-stream connection has a new substream.
@@ -626,9 +647,11 @@ pub extern "C" fn connection_reset(connection_id: u32, buffer_index: u32) {
 /// index can be de-assigned and buffer destroyed once this function returns.
 ///
 /// `has_code` is `1` if the remote reset the stream with an application error code (for
-/// WebTransport, the stream error code of `RESET_STREAM` or `STOP_SENDING`) and the host knows
-/// it, in which case `code` contains that code. `has_code` is `0` if there is no code or the
-/// host doesn't know it (some browsers omit it), in which case `code` must be `0`.
+/// WebTransport, the stream error code of `RESET_STREAM`) and the host knows it, in which case
+/// `code` contains that code. `has_code` is `0` if there is no code or the host doesn't know it
+/// (some browsers omit it), in which case `code` must be `0`.
+///
+/// For a WebTransport `STOP_SENDING`, call [`stream_send_closed`].
 ///
 /// See also [`connection_new`].
 #[unsafe(no_mangle)]

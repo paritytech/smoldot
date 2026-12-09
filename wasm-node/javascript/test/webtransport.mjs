@@ -71,6 +71,7 @@ function config() {
         onConnectionReset: reason => events.push(['reset', reason]),
         onStreamOpened: (id, direction) => events.push(['open', id, direction]),
         onStreamReset: (id, reason, code) => events.push(['stream-reset', id, reason, code]),
+        onStreamSendClosed: id => events.push(['send-closed', id]),
         onWritableBytes: (bytes, id) => events.push(['credit', bytes, id]),
         onMessage: (bytes, id) => events.push(['data', [...bytes], id]),
     };
@@ -287,31 +288,72 @@ test.serial('local reset suppresses callbacks, including streams created after r
     t.is(cfg.events.length, before);
 });
 
-for (const side of ['reader', 'writer']) {
-    const transportError = (message, fields) => Object.assign(new Error(message), fields);
-    for (const [name, error, reason, code] of [
-        ['application code', transportError('no data', { source: 'stream', streamErrorCode: 6 }), 'no data', 6],
-        ['no source', transportError('busy', { streamErrorCode: 2 }), 'busy', 2],
-        ['code 0', transportError('zero', { source: 'stream', streamErrorCode: 0 }), 'zero', 0],
-        ['largest code', transportError('largest', { source: 'stream', streamErrorCode: 0xffffffff }), 'largest', 0xffffffff],
-        ['plain', new Error('plain reset'), 'plain reset', undefined],
-        // Firefox fails the read with a plain TypeError and no code.
-        ['TypeError without a code', new TypeError('Error in input stream'), 'Error in input stream', undefined],
-        ['session', transportError('session reset', { source: 'session', streamErrorCode: 6 }), 'session reset', undefined],
-    ]) {
-        test.serial(`${side} reset reports ${name} error once`, async t => {
-            const { cfg, connection, session } = await setup(t);
-            const raw = rawStream();
-            await open(connection, session, raw);
-            (side === 'reader' ? raw.controller : raw.writerController).error(error);
-            await tick();
-            await tick();
-            t.deepEqual(cfg.events.filter(e => e[0] === 'stream-reset'), [['stream-reset', 0, reason, code]]);
-            t.false(cfg.events.some(e => e[0] === 'reset'));
-            t.true(raw.events.includes(side === 'reader' ? 'abort' : 'cancel'));
-        });
-    }
+const transportError = (message, fields) => Object.assign(new Error(message), fields);
+
+for (const [name, error, reason, code] of [
+    ['application code', transportError('no data', { source: 'stream', streamErrorCode: 6 }), 'no data', 6],
+    ['no source', transportError('busy', { streamErrorCode: 2 }), 'busy', 2],
+    ['code 0', transportError('zero', { source: 'stream', streamErrorCode: 0 }), 'zero', 0],
+    ['largest code', transportError('largest', { source: 'stream', streamErrorCode: 0xffffffff }), 'largest', 0xffffffff],
+    ['plain', new Error('plain reset'), 'plain reset', undefined],
+    // Firefox fails the read with a plain TypeError and no code.
+    ['TypeError without a code', new TypeError('Error in input stream'), 'Error in input stream', undefined],
+    ['session', transportError('session reset', { source: 'session', streamErrorCode: 6 }), 'session reset', undefined],
+]) {
+    test.serial(`reader reset reports ${name} error once`, async t => {
+        const { cfg, connection, session } = await setup(t);
+        const raw = rawStream();
+        await open(connection, session, raw);
+        raw.controller.error(error);
+        await tick();
+        await tick();
+        t.deepEqual(cfg.events.filter(e => e[0] === 'stream-reset'), [['stream-reset', 0, reason, code]]);
+        t.false(cfg.events.some(e => e[0] === 'reset'));
+        t.true(raw.events.includes('abort'));
+    });
 }
+
+test.serial('STOP_SENDING ends only the sending half', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const ack = deferred();
+    const delivered = [];
+    cfg.onMessage = bytes => {
+        delivered.push([...bytes]);
+        return delivered.length === 1 ? ack.promise : undefined;
+    };
+    const raw = rawStream();
+    await open(connection, session, raw);
+    // The response and FIN are queued, and the first chunk is still being delivered.
+    raw.controller.enqueue(new Uint8Array([1]));
+    await tick();
+    raw.controller.enqueue(new Uint8Array([2, 3]));
+    raw.controller.close();
+    raw.writerController.error(transportError('STOP_SENDING', { source: 'stream', streamErrorCode: 0 }));
+    await tick();
+    ack.resolve();
+    await tick();
+    t.deepEqual(delivered, [[1], [2, 3], []]);
+    t.false(cfg.events.some(e => e[0].includes('reset')));
+    // A write already in transit from a worker can arrive after the closure notification.
+    connection.send([new Uint8Array([4])], 0);
+    await tick();
+    t.false(raw.events.some(Array.isArray));
+    t.deepEqual(cfg.events.filter(e => e[0] === 'send-closed'), [['send-closed', 0]]);
+    t.deepEqual(cfg.events.filter(e => e[0] === 'credit'), [['credit', 65536, 0]]);
+});
+
+test.serial('a failed write reports send closure once and still allows a receive reset', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const raw = rawStream(() => Promise.reject(transportError('STOP_SENDING', { source: 'stream', streamErrorCode: 0 })));
+    await open(connection, session, raw);
+    connection.send([new Uint8Array([1])], 0);
+    await tick();
+    t.deepEqual(cfg.events.filter(e => e[0] === 'send-closed'), [['send-closed', 0]]);
+    raw.controller.error(transportError('no data', { source: 'stream', streamErrorCode: 6 }));
+    await tick();
+    await tick();
+    t.deepEqual(cfg.events.filter(e => e[0] === 'stream-reset'), [['stream-reset', 0, 'no data', 6]]);
+});
 
 test.serial('invalid application error codes are omitted', async t => {
     const { cfg, connection, session } = await setup(t);
@@ -576,6 +618,63 @@ for (const worker of [false, true]) {
     });
 }
 
+for (const worker of [false, true]) {
+    test.serial(`${worker ? 'worker' : 'local'} paused reads handle resume, send closure and receive reset`, async t => {
+        const sessions = mockWebTransport(t);
+        const received = [];
+        const stopped = deferred(), reset = deferred();
+        const wasm = fakeWasm(t, {
+            connection_multi_stream_set_handshake_info() { },
+            connection_stream_opened() { },
+            stream_writable_bytes() { },
+            stream_send_closed(id, stream) { stopped.resolve([id, stream]); },
+            stream_reset(id, stream, _, hasCode, code) { reset.resolve([id, stream, hasCode, code]); },
+            stream_message(_, __, index) {
+                const length = wasm.bindings.buffer_size(index);
+                wasm.bindings.buffer_copy(index, 0);
+                received.push([...new Uint8Array(wasm.memory.buffer, 0, length)]);
+                return 1;
+            },
+        });
+        let connection, instance;
+        const eventCallback = event => {
+            if (event.ty !== 'new-connection') return;
+            connection = connect({
+                address: event.address,
+                onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
+                onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
+                onMessage: (data, id) => instance.streamMessage(1, data, id),
+                onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),
+                onStreamSendClosed: id => instance.streamSendClosed(1, id),
+                onStreamReset: (id, reason, code) => instance.streamReset(1, id, reason, code),
+                onConnectionReset: () => { },
+            });
+        };
+        t.teardown(() => connection?.reset());
+        instance = await startInstance(t, wasm, worker, eventCallback);
+        newConnection(wasm, 1, encodeWebTransportAddress(), 1000);
+        while (!sessions.length) await tick();
+        sessions[0].readyControl.resolve();
+        await tick();
+        const raw = rawStream();
+        sessions[0].incoming.enqueue(raw.stream);
+        await tick();
+        raw.controller.enqueue(new Uint8Array([1]));
+        while (received.length < 1) await tick();
+        raw.controller.enqueue(new Uint8Array([2]));
+        for (let i = 0; i < 5; ++i) await tick();
+        t.deepEqual(received, [[1]]);
+        wasm.bindings.stream_resume_reading(1, 0);
+        while (received.length < 2) await tick();
+        t.deepEqual(received, [[1], [2]]);
+        // The second read is paused too. Both notifications must arrive without another resume.
+        raw.writerController.error(new Error('STOP_SENDING'));
+        t.deepEqual(await stopped.promise, [1, 0]);
+        raw.controller.error(transportError('receive reset', { source: 'stream', streamErrorCode: 7 }));
+        t.deepEqual(await reset.promise, [1, 0, 1, 7]);
+    });
+}
+
 test.serial('receiving waits for delivery acknowledgement', async t => {
     const { cfg, connection, session } = await setup(t);
     const ack = deferred();
@@ -597,13 +696,16 @@ test.serial('receiving waits for delivery acknowledgement', async t => {
 
 test.serial('BYOB bounds each read even when the peer writes a larger buffer', async t => {
     const { cfg, connection, session } = await setup(t);
-    const sizes = [];
-    cfg.onMessage = bytes => { sizes.push(bytes.length); };
+    const chunks = [];
+    cfg.onMessage = bytes => { chunks.push(bytes.slice()); };
     const raw = rawStream();
     await open(connection, session, raw);
-    raw.controller.enqueue(new Uint8Array(131073));
+    // Every read after the first reuses the buffer of the previous one.
+    const sent = Uint8Array.from({ length: 131073 }, (_, i) => i % 251);
+    raw.controller.enqueue(sent.slice());
     await tick();
-    t.deepEqual(sizes, [65536, 65536, 1]);
+    t.deepEqual(chunks.map(chunk => chunk.length), [65536, 65536, 1]);
+    t.deepEqual(new Uint8Array(chunks.flatMap(chunk => [...chunk])), sent);
     t.false(cfg.events.some(event => event[0].includes('reset')));
 });
 
@@ -625,28 +727,52 @@ test.serial('write failure after dropping handles closes the session without cal
     t.is(cfg.events.length, count);
 });
 
-test.serial('pending outbound streams count towards the admission limit', async t => {
+test.serial('outbound streams leave the inbound allowance available', async t => {
     const { cfg, connection, session } = await setup(t);
-    for (let i = 0; i < 64; ++i) connection.openOutSubstream();
+    for (let i = 0; i < 65; ++i) connection.openOutSubstream();
     await tick();
-    t.is(session.created.length, 64);
-    connection.openOutSubstream();
-    // `openOutSubstream` is called by Rust, which must not be re-entered.
-    t.false(cfg.events.some(event => event[0] === 'reset'));
-    await tick();
-    t.is(cfg.events.filter(event => event[0] === 'reset').length, 1);
+    t.is(session.created.length, 65);
     for (const pending of session.created) pending.resolve(rawStream().stream);
     await tick();
-    t.false(cfg.events.some(event => event[0] === 'open'));
+    t.is(cfg.events.filter(event => event[0] === 'open' && event[2] === 'outbound').length, 65);
+    session.incoming.enqueue(rawStream().stream);
+    await tick();
+    t.deepEqual(cfg.events.filter(event => event[0] === 'open').at(-1), ['open', 65, 'inbound']);
+    t.false(cfg.events.some(event => event[0] === 'reset'));
 });
+
+for (const name of ['QuotaExceededError', 'NetworkError']) {
+    test.serial(`outbound opens wait for credit and retry ${name} without losing a stream`, async t => {
+        const { cfg, connection, session } = await setup(t);
+        const existing = rawStream();
+        await open(connection, session, existing);
+        const opened = deferred();
+        let attempts = 0, opens = 0;
+        cfg.onStreamOpened = () => { if (++opens === 2) opened.resolve(); };
+        session.createBidirectionalStream = async options => {
+            t.true(options.waitUntilAvailable);
+            if (++attempts <= 2) throw new DOMException('no stream credit', name);
+            return rawStream().stream;
+        };
+        connection.openOutSubstream();
+        connection.openOutSubstream();
+        await opened.promise;
+        connection.send([new Uint8Array([1])], 0);
+        await tick();
+        t.deepEqual(existing.events, [[1]]);
+        t.is(attempts, 4);
+        t.false(cfg.events.some(event => event[0] === 'reset'));
+    });
+}
 
 test.serial('dropping the connection cancels a pending reset report', async t => {
     const { cfg, connection, session } = await setup(t);
-    for (let i = 0; i < 65; ++i) connection.openOutSubstream();
-    connection.reset();
+    // Rust drops the connection after the session has failed, but before the failure has
+    // been reported.
+    void session.closed.catch(() => connection.reset());
+    session.closedControl.reject(new Error('session failed'));
     await tick();
     t.false(cfg.events.some(event => event[0] === 'reset'));
-    await session.closed;
 });
 
 test.serial('dropping a stream cancels its pending reset report', async t => {
@@ -660,10 +786,11 @@ test.serial('dropping a stream cancels its pending reset report', async t => {
     t.true(raw.events.includes('abort'));
 });
 
-test.serial('reset streams count towards the admission limit until acknowledged', async t => {
+test.serial('an inbound stream over the limit is refused alone', async t => {
     const { cfg, session } = await setup(t);
     const ack = deferred();
     cfg.onStreamReset = () => ack.promise;
+    // Reset streams keep their slot until their reset has been delivered.
     for (let i = 0; i < 64; ++i) {
         const raw = rawStream();
         session.incoming.enqueue(raw.stream);
@@ -671,13 +798,64 @@ test.serial('reset streams count towards the admission limit until acknowledged'
         raw.controller.error(new Error('peer reset'));
         await tick();
     }
-    t.is(cfg.events.filter(event => event[0] === 'open').length, 64);
-    session.incoming.enqueue(rawStream().stream);
+    const refused = rawStream();
+    session.incoming.enqueue(refused.stream);
     await tick();
-    t.is(cfg.events.filter(event => event[0] === 'reset').length, 1);
+    t.deepEqual(refused.events.sort(), ['abort', 'cancel']);
     t.is(cfg.events.filter(event => event[0] === 'open').length, 64);
+    t.false(cfg.events.some(event => event[0] === 'reset'));
     ack.resolve();
     await tick();
+    session.incoming.enqueue(rawStream().stream);
+    await tick();
+    t.is(cfg.events.filter(event => event[0] === 'open').length, 65);
+});
+
+test.serial('draining streams do not count towards the inbound limit', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const writing = deferred();
+    const draining = rawStream(() => writing.promise);
+    session.incoming.enqueue(draining.stream);
+    await tick();
+    draining.controller.close();
+    await tick();
+    connection.send([new Uint8Array([1])], 0);
+    connection.closeSend(0);
+    connection.reset(0, true);
+    for (let i = 0; i < 64; ++i) {
+        session.incoming.enqueue(rawStream().stream);
+        await tick();
+    }
+    t.is(cfg.events.filter(event => event[0] === 'open').length, 65);
+    t.false(cfg.events.some(event => event[0] === 'reset'));
+    writing.resolve();
+    await tick();
+    t.true(draining.events.includes('fin'));
+});
+
+test.serial('graceful drops have a separate, reusable drain budget', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const writing = deferred();
+    const retire = async (id, write) => {
+        const raw = rawStream(write);
+        session.incoming.enqueue(raw.stream);
+        raw.controller.close();
+        await tick();
+        connection.send([new Uint8Array([1])], id);
+        connection.closeSend(id);
+        connection.reset(id, true);
+        await tick();
+        return raw.events;
+    };
+    const draining = [];
+    for (let i = 0; i < 64; ++i)
+        draining.push(await retire(i, () => writing.promise));
+    t.deepEqual(await retire(64), ['abort']);
+    writing.resolve();
+    await tick();
+    t.true(draining.every(events => events.includes('fin')));
+    t.deepEqual(await retire(65), [[1], 'fin']);
+    t.false(cfg.events.some(event => event[0].includes('reset')));
 });
 
 for (const { name, size, limit } of [
@@ -712,3 +890,29 @@ for (const { name, size, limit } of [
         await Promise.all(deliveries);
     });
 }
+
+test.serial('worker delivery posts only the bytes of a view', async t => {
+    const { port1, port2 } = new MessageChannel();
+    const pending = connectToInstanceServer({ wasmModule: Promise.resolve({}), portToServer: port1, eventCallback() {} });
+    const server = await new Promise(resolve => { port2.onmessage = event => resolve(event.data.serverToClient); });
+    const instance = await pending;
+    const messages = [];
+    server.onmessage = event => messages.push(event.data);
+    t.teardown(() => {
+        port1.close();
+        port2.close();
+        server.close();
+    });
+    server.postMessage({ ty: 'new-connection', connectionId: 1, address: config().address });
+    await tick();
+    await tick();
+    // A read returns a view on its whole 64 KiB buffer, which posting would clone.
+    const buffer = new Uint8Array(65536);
+    buffer.set([1, 2, 3], 10);
+    const delivery = instance.streamMessage(1, buffer.subarray(10, 13), 0);
+    while (messages.length < 1) await tick();
+    t.deepEqual([...messages[0].message], [1, 2, 3]);
+    t.is(messages[0].message.buffer.byteLength, 3);
+    server.postMessage({ ty: 'transport-delivered', deliveryId: messages[0].deliveryId });
+    await delivery;
+});

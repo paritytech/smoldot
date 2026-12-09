@@ -568,7 +568,9 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         throw new Error('Wrong connection type');
     const address = config.address;
     const windowBytes = 64 * 1024;
-    const maxStreams = 64;
+    const maxInboundStreams = 64;
+    // Each retiring stream can still hold up to one send window.
+    const maxDrainingStreams = 64;
     type Stream = {
         reader: ReadableStreamBYOBReader,
         writer: WritableStreamDefaultWriter<Uint8Array>,
@@ -577,6 +579,7 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         draining: boolean,
         readClosed: boolean,
         writeClosing: boolean,
+        writeStopped: boolean,
         writableBytes: number,
         pendingWrites: Promise<void>,
         finishDraining?: () => void,
@@ -586,14 +589,16 @@ function connectWebTransport(config: ConnectionConfig): Connection {
     let transport: WebTransport | undefined;
     let incoming: ReadableStreamDefaultReader<WebTransportBidirectionalStream> | undefined;
     let nextStreamId = 0;
-    let pendingOpens = 0;
+    let opensWaitingForCredit = 0;
+    const inboundStreams = new Set<number>();
     const drainingStreams = new Set<Promise<void>>();
     const streams = new Map<number, Stream>();
     const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
     const disposeStream = (id: number, stream: Stream) => {
+        if (!streams.delete(id)) return;
+        inboundStreams.delete(id);
         stream.active = false;
-        streams.delete(id);
         stream.finishDraining?.();
         stream.finishDraining = undefined;
         void stream.writer.abort().catch(() => {}).finally(() => stream.writer.releaseLock());
@@ -651,14 +656,19 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         void stream.writable.abort().catch(() => {});
         void stream.readable.cancel().catch(() => {});
     };
+    const stopSending = (id: number, stream: Stream) => {
+        if (stream.writeStopped) return;
+        stream.writeStopped = true;
+        if (connectionOpen && !connectionDropped && stream.active && !stream.writeClosing)
+            config.onStreamSendClosed(id);
+    };
     const registerStream = async (raw: WebTransportBidirectionalStream, direction: 'inbound' | 'outbound') => {
         if (!connectionOpen || connectionDropped) {
             discardStream(raw);
             return;
         }
-        if (streams.size + pendingOpens >= maxStreams) {
+        if (direction === 'inbound' && inboundStreams.size >= maxInboundStreams) {
             discardStream(raw);
-            stop('WebTransport stream admission limit reached');
             return;
         }
         if (nextStreamId > 0xffffffff) {
@@ -674,19 +684,25 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             draining: false,
             readClosed: false,
             writeClosing: false,
+            writeStopped: false,
             writableBytes: windowBytes,
             pendingWrites: Promise.resolve(),
         };
         streams.set(id, stream);
-        // STOP_SENDING can reject writer.closed even when no write is pending.
-        void stream.writer.closed.catch(error => failStream(id, stream, error));
+        if (direction === 'inbound') inboundStreams.add(id);
         await config.onStreamOpened(id, direction);
         if (!connectionOpen || connectionDropped || !stream.active || stream.draining) return;
+        // A reset can arrive while onMessage is paused and no read() is pending.
+        void stream.reader.closed.catch(error => failStream(id, stream, error));
+        void stream.writer.closed.catch(() => stopSending(id, stream));
         config.onWritableBytes(windowBytes, id);
         void (async () => {
+            // The consumer is done with a message once `onMessage` has returned and its
+            // promise resolved, so each read reuses the previous read's buffer.
+            let buffer = new Uint8Array(windowBytes);
             while (connectionOpen && stream.active) {
                 // BYOB limits each read and worker message, regardless of peer write sizes.
-                const result = await stream.reader.read(new Uint8Array(windowBytes));
+                const result = await stream.reader.read(buffer);
                 if (!connectionOpen || connectionDropped || !stream.active || stream.draining) return;
                 if (result.value && result.value.byteLength !== 0)
                     await config.onMessage(result.value, id);
@@ -697,6 +713,7 @@ function connectWebTransport(config: ConnectionConfig): Connection {
                     await config.onMessage(new Uint8Array(0), id);
                     return;
                 }
+                buffer = new Uint8Array(result.value.buffer);
             }
         })().catch(error => failStream(id, stream, error));
     };
@@ -730,6 +747,44 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         })().catch(error => stop(errorMessage(error)));
     }).catch(error => stop(errorMessage(error)));
 
+    // The pinned DOM typings predate waitUntilAvailable.
+    const openOptions: WebTransportSendStreamOptions & { waitUntilAvailable: boolean } = { waitUntilAvailable: true };
+    const tryOpenStream = async (session: WebTransport) => {
+        let raw: WebTransportBidirectionalStream;
+        try {
+            raw = await session.createBidirectionalStream(openOptions);
+        } catch (error) {
+            // Some browsers reject instead of waiting for credit. Chromium uses NetworkError
+            // for stream creation failures. Session loss is reported by transport.closed.
+            if (error instanceof Error && (error.name === 'QuotaExceededError' || error.name === 'NetworkError'))
+                return false;
+            throw error;
+        }
+        await registerStream(raw, 'outbound');
+        return true;
+    };
+    const openOutSubstream = async () => {
+        await ready;
+        if (!connectionOpen || connectionDropped || !transport) return;
+        if (opensWaitingForCredit === 0 && await tryOpenStream(transport)) return;
+        if (!connectionOpen || connectionDropped) return;
+
+        // The first waiter owns the retry timer and services every queued open, one per credit.
+        opensWaitingForCredit++;
+        if (opensWaitingForCredit > 1) return;
+        let retryDelayMs = 50;
+        while (opensWaitingForCredit > 0) {
+            if (retryDelayMs > 0) await new Promise(resolve => setTimeout(resolve, retryDelayMs));
+            if (!connectionOpen || connectionDropped) return;
+            if (await tryOpenStream(transport)) {
+                opensWaitingForCredit--;
+                retryDelayMs = 0;
+            } else {
+                retryDelayMs = Math.min(1000, Math.max(50, retryDelayMs * 2));
+            }
+        }
+    };
+
     return {
         reset: (streamId?: number, graceful = false) => {
             if (streamId === undefined) {
@@ -746,10 +801,12 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             }
             const stream = streams.get(streamId);
             if (!stream) return;
-            if (!graceful || !stream.readClosed || !stream.writeClosing) {
+            if (!graceful || !stream.readClosed || !stream.writeClosing ||
+                drainingStreams.size >= maxDrainingStreams) {
                 disposeStream(streamId, stream);
                 return;
             }
+            inboundStreams.delete(streamId);
             stream.draining = true;
             let complete!: () => void;
             const finished = new Promise<void>(resolve => { complete = resolve; });
@@ -766,22 +823,13 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             drainingStreams.add(finished);
         },
         openOutSubstream: () => {
-            if (!connectionOpen || connectionDropped) return;
-            if (streams.size + pendingOpens >= maxStreams) {
-                stop('WebTransport stream admission limit reached');
-                return;
-            }
-            pendingOpens++;
-            void ready.then(async () => {
-                if (!connectionOpen || !transport) return;
-                const stream = await transport.createBidirectionalStream();
-                pendingOpens--;
-                await registerStream(stream, 'outbound');
-            }).catch(error => stop(errorMessage(error)));
+            void openOutSubstream().catch(error => {
+                if (!connectionDropped) stop(errorMessage(error));
+            });
         },
         send: (data: Array<Uint8Array>, streamId?: number) => {
             const stream = streamId === undefined ? undefined : streams.get(streamId);
-            if (!connectionOpen || !stream || !stream.active || stream.writeClosing)
+            if (!connectionOpen || !stream || !stream.active || stream.writeClosing || stream.writeStopped)
                 return;
             const length = data.reduce((sum, bytes) => sum + bytes.length, 0);
             if (length > stream.writableBytes) {
@@ -798,11 +846,16 @@ function connectWebTransport(config: ConnectionConfig): Connection {
                 offset += chunk.length;
             }
             stream.pendingWrites = stream.pendingWrites.then(async () => {
-                if (!connectionOpen || !stream.active) return;
-                await stream.writer.ready;
-                if (!connectionOpen || !stream.active) return;
-                await stream.writer.write(bytes);
-                if (!connectionOpen || !stream.active || stream.writeClosing) return;
+                if (!connectionOpen || !stream.active || stream.writeStopped) return;
+                try {
+                    await stream.writer.ready;
+                    if (!connectionOpen || !stream.active || stream.writeStopped) return;
+                    await stream.writer.write(bytes);
+                } catch (_) {
+                    stopSending(streamId!, stream);
+                    return;
+                }
+                if (!connectionOpen || !stream.active || stream.writeClosing || stream.writeStopped) return;
                 stream.writableBytes += length;
                 config.onWritableBytes(length, streamId);
             }).catch(error => failStream(streamId!, stream, error));
@@ -812,8 +865,8 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             if (!connectionOpen || !stream || !stream.active || stream.writeClosing) return;
             stream.writeClosing = true;
             stream.pendingWrites = stream.pendingWrites.then(async () => {
-                if (connectionOpen && stream.active) await stream.writer.close();
-            }).catch(error => failStream(streamId!, stream, error));
+                if (connectionOpen && stream.active && !stream.writeStopped) await stream.writer.close();
+            }).catch(() => stopSending(streamId!, stream));
         },
     };
 }
