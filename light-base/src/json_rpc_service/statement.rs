@@ -118,9 +118,10 @@ impl StatementSubmitError {
 
 /// Validates a SCALE-encoded statement and broadcasts it to the network.
 ///
-/// The checks run in the order polkadot-sdk's `Store::submit` applies them — expiry, then size,
-/// then proof — so that a client submitting a statement failing several of them is told the same
-/// reason a full node would give. Checks needing a local store or chain state are skipped.
+/// The checks run in the order polkadot-sdk's `Store::submit` applies them - expiry, then size,
+/// then topics, then proof - so that a client submitting a statement failing several of them is
+/// told the same reason a full node would give. Checks needing a local store or chain state are
+/// skipped.
 ///
 /// The `broadcast` closure is only called if the statement is valid.
 pub async fn validate_and_broadcast_statement<F, Fut>(
@@ -151,6 +152,10 @@ where
         ));
     }
 
+    if statement.topics.is_empty() {
+        return Ok(StatementSubmitResult::Invalid(InvalidReason::NoTopics));
+    }
+
     if statement.proof.is_none() {
         return Ok(StatementSubmitResult::Invalid(InvalidReason::NoProof));
     }
@@ -166,9 +171,11 @@ where
 }
 
 /// Whether a statement received from a peer may be delivered to subscriptions: the checks of
-/// `statement_submit` that need no store, expiry and presence of a proof.
+/// `statement_submit` that need no store, expiry and presence of a topic and of a proof.
 pub(super) fn is_deliverable(statement: &codec::Statement, now_from_unix_epoch: Duration) -> bool {
-    !is_expired(statement, now_from_unix_epoch) && statement.proof.is_some()
+    !is_expired(statement, now_from_unix_epoch)
+        && !statement.topics.is_empty()
+        && statement.proof.is_some()
 }
 
 /// The most significant 32 bits of `expiry` hold a UNIX timestamp in seconds. A statement expiring
@@ -364,28 +371,22 @@ impl StatementSubscriptions {
             .collect()
     }
 
-    pub(super) fn build_combined_affinity_filter(
-        &self,
-        config: &StatementProtocolConfig,
-    ) -> network_service::AffinityFilter {
-        let mut all_topics: Vec<&[u8; 32]> = Vec::new();
+    /// Returns the topics of all the subscriptions, for the network service to advertise.
+    pub(super) fn topic_affinity(&self) -> network_service::TopicAffinity {
+        let mut all_topics: Vec<[u8; 32]> = Vec::new();
 
         for sub in self.subscriptions.values() {
             match &sub.topic_filter {
-                TopicFilter::Any => {
-                    return network_service::AffinityFilter::match_all(config.bloom_seed());
-                }
+                TopicFilter::Any => return network_service::TopicAffinity::All,
                 TopicFilter::MatchAll(topics) | TopicFilter::MatchAny(topics) => {
-                    all_topics.extend(topics.iter());
+                    all_topics.extend(topics.iter().copied());
                 }
             }
         }
 
-        network_service::AffinityFilter::from_topics(
-            all_topics.into_iter(),
-            config.bloom_seed(),
-            config.false_positive_rate(),
-        )
+        all_topics.sort_unstable();
+        all_topics.dedup();
+        network_service::TopicAffinity::Topics(all_topics)
     }
 }
 
@@ -395,18 +396,6 @@ mod tests {
     use alloc::string::ToString as _;
     use core::time::Duration;
     use futures_lite::future::block_on;
-
-    const SEED: u128 = 0x5EED_5EED_5EED_5EED_5EED_5EED_5EED_5EED;
-    const FPR: f64 = 0.01;
-
-    fn test_config() -> StatementProtocolConfig {
-        StatementProtocolConfig::new(
-            NonZero::new(128).unwrap(),
-            FPR,
-            SEED,
-            Duration::from_secs(1),
-        )
-    }
 
     fn make_subscriptions(
         entries: Vec<(&str, TopicFilter, Option<NonZero<usize>>)>,
@@ -443,7 +432,7 @@ mod tests {
             decryption_key: None,
             expiry,
             channel: None,
-            topics: Vec::new(),
+            topics: vec![[0; 32]],
             data,
         })
         .unwrap()
@@ -524,8 +513,26 @@ mod tests {
     }
 
     #[test]
-    fn is_deliverable_requires_proof_and_future_expiry() {
+    fn validate_and_broadcast_no_topics() {
+        // The statement also has no proof: the topics check runs before the proof check.
+        let mut statement = decoded_statement(false, FUTURE_EXPIRY);
+        statement.topics.clear();
+        let encoded = codec::encode_statement(&statement).unwrap();
+        let result = block_on(validate_and_broadcast_statement(&encoded, NOW, |_| async {
+            unreachable!()
+        }));
+        assert_eq!(
+            result,
+            Ok(StatementSubmitResult::Invalid(InvalidReason::NoTopics))
+        );
+    }
+
+    #[test]
+    fn is_deliverable_requires_topic_proof_and_future_expiry() {
         assert!(is_deliverable(&decoded_statement(true, FUTURE_EXPIRY), NOW));
+        let mut no_topics = decoded_statement(true, FUTURE_EXPIRY);
+        no_topics.topics.clear();
+        assert!(!is_deliverable(&no_topics, NOW));
         assert!(!is_deliverable(
             &decoded_statement(false, FUTURE_EXPIRY),
             NOW
@@ -587,44 +594,35 @@ mod tests {
     }
 
     #[test]
-    fn build_combined_affinity_empty_subscriptions() {
-        let config = test_config();
+    fn topic_affinity_empty_subscriptions() {
         let subs = make_subscriptions(vec![]);
-        let filter = subs.build_combined_affinity_filter(&config);
-
-        // Empty subscription set: no topics are ever in the filter.
-        assert!(!filter.contains(&[1u8; 32]));
-        // A statement with no topics (broadcast) still matches.
-        let broadcast: &[&[u8; 32]] = &[];
-        assert!(filter.matches_statement(broadcast));
+        assert_eq!(
+            subs.topic_affinity(),
+            network_service::TopicAffinity::Topics(vec![])
+        );
     }
 
     #[test]
-    fn build_combined_affinity_any_filter_matches_everything() {
-        let config = test_config();
-        let subs = make_subscriptions(vec![("s", TopicFilter::Any, None)]);
-        let filter = subs.build_combined_affinity_filter(&config);
-
-        // TopicFilter::Any returns the broadcast `match_all` filter: every topic matches.
-        assert!(filter.contains(&[1u8; 32]));
-        assert!(filter.contains(&[99u8; 32]));
-        let t = [7u8; 32];
-        assert!(filter.matches_statement(&[&t]));
+    fn topic_affinity_any_filter_is_all() {
+        let subs = make_subscriptions(vec![
+            ("a", TopicFilter::match_any(vec![[1u8; 32]]).unwrap(), None),
+            ("s", TopicFilter::Any, None),
+        ]);
+        assert_eq!(subs.topic_affinity(), network_service::TopicAffinity::All);
     }
 
     #[test]
-    fn build_combined_affinity_match_any_union() {
-        let config = test_config();
+    fn topic_affinity_match_any_union() {
         let t1 = [1u8; 32];
         let t2 = [2u8; 32];
         let subs = make_subscriptions(vec![
             ("a", TopicFilter::match_any(vec![t1]).unwrap(), None),
-            ("b", TopicFilter::match_any(vec![t2]).unwrap(), None),
+            ("b", TopicFilter::match_any(vec![t2, t1]).unwrap(), None),
         ]);
-        let filter = subs.build_combined_affinity_filter(&config);
-
-        assert!(filter.contains(&t1));
-        assert!(filter.contains(&t2));
+        assert_eq!(
+            subs.topic_affinity(),
+            network_service::TopicAffinity::Topics(vec![t1, t2])
+        );
     }
 
     #[test]
