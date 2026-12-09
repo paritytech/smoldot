@@ -36,41 +36,41 @@ ark-ff = { version = "0.6.0", default-features = false }
 ark-serialize = { version = "0.6.0", default-features = false }
 arrayvec = { version = "0.7.6", default-features = false }
 base32 = { version = "0.5.1", default-features = false }
-base64 = { version = "0.22.0", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 blake2-rfc = { version = "0.2.18", default-features = false }
 bs58 = { version = "0.5.1", default-features = false, features = ["alloc"] }
-chacha20 = { version = "0.9.1", default-features = false }
+chacha20 = { version = "0.10.2", default-features = false }
 derive_more = { version = "2.0", default-features = false, features = ["full"] }
-ed25519-zebra = { version = "4.1.0", default-features = false, features = ["alloc"] }
+ed25519-zebra = { version = "5.0.1", default-features = false, features = ["alloc"] }
 either = { version = "1.9.0", default-features = false }
 fastbloom = { version = "0.17", default-features = false }
 fnv = { version = "1.0.7", default-features = false }
-hashbrown = { version = "0.16.0", default-features = false, features = ["raw-entry", "serde"] }   # TODO: remove serde feature
+hashbrown = { version = "0.17.1", default-features = false, features = ["raw-entry", "serde"] }   # TODO: remove serde feature
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
-itertools = { version = "0.14.0", default-features = false }
+itertools = { version = "0.15.0", default-features = false }
 libm = { version = "0.2.8", default-features = false }
 libsecp256k1 = { version = "0.7.1", default-features = false, features = ["static-context", "hmac"] }
 # The log` crate is forbidden, as it is very impolite to emit logs from a library.
 merlin = { version = "3.0", default-features = false }
 nom = { version = "8.0.0", default-features = false, features = ["alloc"] }
-num-bigint = { version = "0.4.3", default-features = false }
+num-bigint = { version = "0.5.1", default-features = false }
 num-rational = { version = "0.4.1", default-features = false, features = ["num-bigint"] }
 num-traits = { version = "0.2.19", default-features = false }
-poly1305 = { version = "0.8.0", default-features = false }
-rand = { version = "0.8.6", default-features = false, features = ["alloc"] }
-rand_chacha = { version = "0.3.1", default-features = false }
+poly1305 = { version = "0.9.1", default-features = false }
+rand = { version = "0.10.4", default-features = false, features = ["alloc"] }
+rand_chacha = { version = "0.10.0", default-features = false }
 ruzstd = { version = "0.9.1", default-features = false }
 schnorrkel = { version = "0.11.2", default-features = false, features = ["preaudit_deprecated", "alloc"] }
 serde = { version = "1.0.183", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.104", default-features = false, features = ["alloc", "raw_value"] }
-sha2 = { version = "0.10.7", default-features = false }
-sha3 = { version = "0.10.8", default-features = false }
+sha2 = { version = "0.11.3", default-features = false }
+sha3 = { version = "0.12.0", default-features = false }
 siphasher = { version = "1.0.1", default-features = false }
 slab = { version = "0.4.8", default-features = false }
 smallvec = { version = "1.13.2", default-features = false }
-strum = { version = "0.27", default-features = false, features = ["derive"] }
+strum = { version = "0.28", default-features = false, features = ["derive"] }
 twox-hash = { version = "2.0.0", default-features = false, features = ["xxhash64"] }
-wasmi = { version = "0.40.0", default-features = false }
+wasmi = { version = "2.0.5", default-features = false }
 x25519-dalek = { version = "2.0.0-rc.3", default-features = false, features = ["alloc", "precomputed-tables", "static_secrets", "zeroize"] }
 zeroize = { version = "1.7.0", default-features = false, features = ["alloc"] }
 
@@ -85,11 +85,11 @@ soketto = { version = "0.8.0", optional = true }
 [target.'cfg(any(all(target_arch = "x86_64", any(target_os = "windows", all(target_os = "linux", target_env = "gnu"), target_os = "macos")), all(target_arch = "aarch64", target_os = "linux", target_env = "gnu"), all(target_arch = "s390x", target_os = "linux", target_env = "gnu")))'.dependencies]
 # `wasmtime` feature
 # Note that we have to enable more features than needed just in order to disable them, as wasmtime does trickeries such as <https://github.com/bytecodealliance/wasmtime/blob/9fd00a0aaf157c98a1c588e55c844ea27a81a3cf/crates/wasmtime/src/config.rs#L259-L264>
-wasmtime = { version = "36.0.24", default-features = false, features = ["async", "cranelift", "gc", "gc-null", "component-model", "threads"], optional = true }
+wasmtime = { version = "46.0.3", default-features = false, features = ["async", "cranelift", "gc", "gc-null", "component-model", "threads"], optional = true }
 
 [dev-dependencies]
 criterion = "0.8.2"
-rand = { version = "0.8.6", default-features = false, features = ["std", "std_rng"] }
+rand = { version = "0.10.4", default-features = false, features = ["std", "std_rng"] }
 wat = "1.216.0"
 
 [package.metadata.docs.rs]

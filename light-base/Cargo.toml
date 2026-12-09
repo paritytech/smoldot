@@ -20,7 +20,7 @@ required-features = ["std"]
 [dependencies]
 async-channel = { version = "2.5.0", default-features = false }
 async-lock = { version = "3.0.0", default-features = false }
-base64 = { version = "0.22.0", default-features = false, features = ["alloc"] }
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 blake2-rfc = { version = "0.2.18", default-features = false }
 bs58 = { version = "0.5.1", default-features = false, features = ["alloc"] }
 derive_more = { version = "2.0", default-features = false, features = ["full"] }
@@ -30,24 +30,24 @@ fnv = { version = "1.0.7", default-features = false }
 futures-channel = { version = "0.3.31", default-features = false, features = ["alloc"] }
 futures-lite = { version = "2.3.0", default-features = false, features = ["alloc"] }
 futures-util = { version = "0.3.27", default-features = false, features = ["alloc", "sink"] }  # TODO: slim down these features and consider removing this dependency altogether
-hashbrown = { version = "0.16.0", default-features = false }
+hashbrown = { version = "0.17.1", default-features = false }
 hex = { version = "0.4.3", default-features = false }
-itertools = { version = "0.14.0", default-features = false, features = ["use_alloc"] }
+itertools = { version = "0.15.0", default-features = false, features = ["use_alloc"] }
 lru = { version = "0.19.0", default-features = false, features = ["hashbrown"] } # The `hashbrown` feature brings no-std compatibility.
 pin-project = "1.1.5"
-rand = { version = "0.8.6", default-features = false, features = ["alloc"] }
-rand_chacha = { version = "0.3.1", default-features = false }
+rand = { version = "0.10.4", default-features = false, features = ["alloc"] }
+rand_chacha = { version = "0.10.0", default-features = false }
 serde = { version = "1.0.183", default-features = false, features = ["alloc", "derive"] }
 serde_json = { version = "1.0.104", default-features = false, features = ["alloc"] }
 siphasher = { version = "1.0.1", default-features = false }
 slab = { version = "0.4.8", default-features = false }
 smoldot = { version = "8.0.0", path = "../lib", default-features = false }
-strum = { version = "0.27", default-features = false, features = ["derive"] }
+strum = { version = "0.28", default-features = false, features = ["derive"] }
 zeroize = { version = "1.7.0", default-features = false, features = ["alloc"] }
 
 # `std` feature
 # Add here the crates that cannot function without the help of the operating system or environment.
-parking_lot = { version = "0.12.1", optional = true }
+parking_lot = { version = "0.13.0", optional = true }
 log = { version = "0.4.18", default-features = false, optional = true }
 smol = { version = "2.0.0", optional = true }
 
