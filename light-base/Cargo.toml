@@ -47,13 +47,12 @@ zeroize = { version = "1.7.0", default-features = false, features = ["alloc"] }
 
 # `std` feature
 # Add here the crates that cannot function without the help of the operating system or environment.
-parking_lot = { version = "0.13.0", optional = true }
 log = { version = "0.4.18", default-features = false, optional = true }
 smol = { version = "2.0.0", optional = true }
 
 [features]
 default = ["std", "wasmtime"]
-std = ["dep:parking_lot", "dep:log", "dep:smol", "rand/std", "rand/std_rng", "smoldot/std"]
+std = ["dep:log", "dep:smol", "rand/std", "rand/std_rng", "smoldot/std"]
 wasmtime = ["smoldot/wasmtime"]
 
 [dev-dependencies]
