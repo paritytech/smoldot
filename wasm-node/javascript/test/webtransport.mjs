@@ -523,8 +523,8 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
                 });
             } else if (event.ty === 'stream-send') connection.send(event.data, event.streamId);
             else if (event.ty === 'stream-send-close') connection.closeSend(event.streamId);
-            else if (event.ty === 'connection-stream-reset') connection.reset(event.streamId, event.graceful);
-            else if (event.ty === 'connection-reset') connection.reset(undefined, event.graceful);
+            else if (event.ty === 'connection-stream-reset') connection.reset(event.streamId);
+            else if (event.ty === 'connection-reset') connection.reset();
         };
         instance = await startInstance(t, wasm, worker, eventCallback);
         newConnection(wasm, 1, encodeWebTransportAddress(), 1000);
@@ -550,8 +550,6 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
         }
         while (!events.some(event => event.ty === 'connection-reset')) await tick();
         await tick();
-        t.true(events.some(event => event.ty === 'connection-stream-reset' && event.graceful === true));
-        t.true(events.some(event => event.ty === 'connection-reset' && event.graceful === true));
         t.deepEqual(raw.events.filter(Array.isArray), [[42]]);
         if (blocked) t.false(raw.events.includes('fin'));
         write.resolve();
@@ -563,12 +561,83 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
             t.false(unclaimedStream.events.includes('fin'));
             const drops = events.filter(event => event.ty === 'connection-stream-reset' || event.ty === 'connection-reset');
             t.deepEqual(drops.map(event => event.streamId), [0, 1, undefined]);
-            t.is(drops[1].graceful, undefined);
-            t.is(drops[2].graceful, true);
         }
         t.deepEqual(callbacksAfterDrop, []);
     });
 }
+
+test.serial('worker drains a stream dropped after the page reads FIN but before the worker gets it', async t => {
+    const sessions = mockWebTransport(t);
+    let connection, instance;
+    let finPosted = false;
+    let finSeenByRust = false;
+    const postMessage = MessagePort.prototype.postMessage;
+    MessagePort.prototype.postMessage = function (message, ...rest) {
+        if (message?.ty === 'stream-message' && message.message?.length === 0) finPosted = true;
+        return postMessage.call(this, message, ...rest);
+    };
+    t.teardown(() => { MessagePort.prototype.postMessage = postMessage; });
+    const opened = new Set();
+    const wasm = fakeWasm(t, {
+        connection_multi_stream_set_handshake_info() { },
+        connection_stream_opened(_, stream) { opened.add(stream); },
+        stream_reset() { },
+        stream_writable_bytes() { },
+        stream_message(id, stream, index) {
+            const { bindings, memory } = wasm;
+            if (bindings.buffer_size(index) === 0) {
+                finSeenByRust = true;
+                return 0;
+            }
+            new Uint8Array(memory.buffer)[200] = 42;
+            new DataView(memory.buffer).setUint32(100, 200, true);
+            new DataView(memory.buffer).setUint32(104, 1, true);
+            bindings.stream_send(id, stream, 100, 1);
+            bindings.stream_send_close(id, stream);
+            return 0;
+        },
+    });
+    t.teardown(() => connection?.reset());
+    const events = [];
+    const eventCallback = event => {
+        events.push(event);
+        if (event.ty === 'new-connection') {
+            connection = connect({
+                address: event.address,
+                onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
+                onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
+                onMessage: (data, id) => instance.streamMessage(1, data, id),
+                onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),
+                onStreamSendClosed: () => { },
+                onStreamReset: (id, reason, code) => instance.streamReset(1, id, reason, code),
+                onConnectionReset: () => { },
+            });
+        } else if (event.ty === 'stream-send') connection.send(event.data, event.streamId);
+        else if (event.ty === 'stream-send-close') connection.closeSend(event.streamId);
+        else if (event.ty === 'connection-stream-reset') connection.reset(event.streamId);
+        else if (event.ty === 'connection-reset') connection.reset();
+    };
+    instance = await startInstance(t, wasm, true, eventCallback);
+    newConnection(wasm, 1, encodeWebTransportAddress(), 1000);
+    while (!sessions.length) await tick();
+    sessions[0].readyControl.resolve();
+    await tick();
+    const write = deferred();
+    const raw = rawStream(() => write.promise);
+    sessions[0].incoming.enqueue(raw.stream);
+    while (!opened.has(0)) await tick();
+    raw.controller.enqueue(new Uint8Array([1]));
+    while (!raw.events.some(Array.isArray)) await tick();
+    raw.controller.close();
+    for (let i = 0; i < 200 && !finPosted; i++) await null;
+    t.true(finPosted);
+    t.false(finSeenByRust);
+    wasm.bindings.connection_stream_reset(1, 0);
+    for (let i = 0; i < 10; i++) await tick();
+    write.resolve();
+    for (let i = 0; i < 10; i++) await tick();
+    t.deepEqual(raw.events, [[42], 'fin']);
+});
 
 for (const worker of [false, true]) {
     test.serial(`${worker ? 'worker' : 'local'} preserves optional reset codes across the Wasm ABI`, async t => {
@@ -718,8 +787,8 @@ test.serial('write failure after dropping handles closes the session without cal
     await tick();
     connection.send([new Uint8Array([42])], 0);
     connection.closeSend(0);
-    connection.reset(0, true);
-    connection.reset(undefined, true);
+    connection.reset(0);
+    connection.reset();
     const count = cfg.events.length;
     writing.reject(new Error('peer stopped receiving'));
     await session.closed;
@@ -821,7 +890,7 @@ test.serial('draining streams do not count towards the inbound limit', async t =
     await tick();
     connection.send([new Uint8Array([1])], 0);
     connection.closeSend(0);
-    connection.reset(0, true);
+    connection.reset(0);
     for (let i = 0; i < 64; ++i) {
         session.incoming.enqueue(rawStream().stream);
         await tick();
@@ -843,7 +912,7 @@ test.serial('graceful drops have a separate, reusable drain budget', async t => 
         await tick();
         connection.send([new Uint8Array([1])], id);
         connection.closeSend(id);
-        connection.reset(id, true);
+        connection.reset(id);
         await tick();
         return raw.events;
     };
