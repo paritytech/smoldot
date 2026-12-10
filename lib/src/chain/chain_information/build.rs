@@ -285,6 +285,23 @@ impl StorageGet {
         ChainInformationBuild::from_call_in_progress(self.0.inject_value(value), self.1)
     }
 
+    /// See [`runtime_call::StorageGet::value_from_proof`].
+    pub fn value_from_proof<'a>(
+        &self,
+        proof: &'a trie::proof_decode::DecodedTrieProof<impl AsRef<[u8]>>,
+        trie_root: &[u8; 32],
+    ) -> Result<runtime_call::ValueFromProof<'a>, trie::proof_decode::IncompleteProofError> {
+        self.0.value_from_proof(proof, trie_root)
+    }
+
+    /// See [`runtime_call::StorageGet::inject_value_from_proof`].
+    pub fn inject_value_from_proof(
+        self,
+        value: runtime_call::ValueFromProof,
+    ) -> ChainInformationBuild {
+        ChainInformationBuild::from_call_in_progress(self.0.inject_value_from_proof(value), self.1)
+    }
+
     /// Returns the runtime call currently being made.
     pub fn call_in_progress(&self) -> RuntimeCall {
         self.1.call_in_progress.unwrap()
