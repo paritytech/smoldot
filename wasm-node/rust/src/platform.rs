@@ -1471,7 +1471,42 @@ pub(crate) fn stream_reset(
 #[cfg(test)]
 mod webtransport_tests {
     use super::*;
+    use crate::bindings::test_host::{self, Call};
     use alloc::vec;
+    use futures_util::FutureExt as _;
+    use smoldot_light::platform::PlatformRef as _;
+
+    fn open_test_stream(stream_id: u32) -> (MultiStreamWrapper, StreamWrapper) {
+        let mut state = STATE.try_lock().unwrap();
+        let id = state.next_connection_id;
+        state.next_connection_id += 1;
+        state.connections.insert(
+            id,
+            Connection {
+                accept_substreams: true,
+                webtransport: true,
+                inner: initial_multistream_state(true),
+                something_happened: event_listener::Event::new(),
+            },
+        );
+        drop(state);
+
+        let mut connection = MultiStreamWrapper(id);
+        connection_stream_opened(id, stream_id, 0);
+        let Some(Some((stream, SubstreamDirection::Inbound))) =
+            PLATFORM_REF.next_substream(&mut connection).now_or_never()
+        else {
+            panic!("expected the newly opened stream");
+        };
+        (connection, stream)
+    }
+
+    fn stream_update_ready(stream: &mut StreamWrapper) -> bool {
+        PLATFORM_REF
+            .wait_read_write_again(pin::Pin::new(stream))
+            .now_or_never()
+            .is_some()
+    }
 
     #[test]
     fn address_abi_vectors() {
@@ -1536,6 +1571,84 @@ mod webtransport_tests {
     }
 
     #[test]
+    fn consuming_buffered_data_resumes_the_host_and_wakes_the_protocol_once() {
+        let _host = test_host::enter();
+        let stream_id = 7;
+        let (connection, mut stream) = open_test_stream(stream_id);
+        let id = connection.0;
+        let almost_full = vec![0; WEBTRANSPORT_PAUSE_BYTES - 1].into_boxed_slice();
+        assert!(!stream_message(id, stream_id, almost_full));
+        assert!(stream_update_ready(&mut stream));
+        assert!(stream_message(id, stream_id, Box::from(&[0][..])));
+        assert!(stream_update_ready(&mut stream));
+        assert!(test_host::take_calls().is_empty());
+
+        {
+            let mut io = PLATFORM_REF
+                .read_write_access(pin::Pin::new(&mut stream))
+                .unwrap();
+            assert_eq!(io.incoming_bytes_take_array::<1>().unwrap(), Some([0]));
+            io.expected_incoming_bytes = Some(4);
+        }
+        // The next four bytes are already buffered. Rust must wake without another host message.
+        assert!(stream_update_ready(&mut stream));
+        assert_eq!(
+            test_host::take_calls(),
+            [Call::ResumeReading(id, stream_id)]
+        );
+
+        {
+            let mut io = PLATFORM_REF
+                .read_write_access(pin::Pin::new(&mut stream))
+                .unwrap();
+            io.expected_incoming_bytes = Some(4);
+            io.close_write();
+        }
+        // Leaving those bytes untouched doesn't schedule another wake or another resume.
+        assert!(!stream_update_ready(&mut stream));
+        assert_eq!(test_host::take_calls(), [Call::CloseSend(id, stream_id)]);
+        drop(stream);
+        drop(connection);
+        assert_eq!(
+            test_host::take_calls(),
+            [Call::ResetStream(id, stream_id), Call::ResetConnection(id)]
+        );
+    }
+
+    #[test]
+    fn exceeding_the_receive_limit_resets_the_stream_once() {
+        let _host = test_host::enter();
+        let stream_id = 9;
+        for (pause_first, message) in [
+            (
+                false,
+                vec![0; WEBTRANSPORT_MAX_MESSAGE_BYTES + 1].into_boxed_slice(),
+            ),
+            (true, Box::from(&b"x"[..])),
+        ] {
+            let (connection, mut stream) = open_test_stream(stream_id);
+            let id = connection.0;
+            if pause_first {
+                assert!(stream_message(id, stream_id, full_read()));
+            }
+            assert!(!stream_message(id, stream_id, message));
+            assert_eq!(test_host::take_calls(), [Call::ResetStream(id, stream_id)]);
+
+            assert!(stream_update_ready(&mut stream));
+            let Err(error) = PLATFORM_REF.read_write_access(pin::Pin::new(&mut stream)) else {
+                panic!("expected a receive limit error");
+            };
+            assert_eq!(
+                error.to_string(),
+                "WebTransport receive buffer limit exceeded"
+            );
+            drop(stream);
+            drop(connection);
+            assert_eq!(test_host::take_calls(), [Call::ResetConnection(id)]);
+        }
+    }
+
+    #[test]
     fn unread_wrapper_bytes_keep_the_reader_paused_until_consumed() {
         let mut stream = Stream::new();
         assert!(stream.queue_webtransport_message(full_read()));
@@ -1593,27 +1706,25 @@ mod webtransport_tests {
 
     #[test]
     fn removing_pending_streams_resets_only_live_unclaimed_streams() {
-        let already_reset = Stream {
-            reset: Some(StreamError {
-                message: "peer reset".into(),
-                code: None,
-            }),
-            ..Stream::new()
-        };
-        let mut streams = BTreeMap::from([
-            ((7, Some(1)), Stream::new()),
-            ((7, Some(2)), already_reset),
-            ((7, Some(3)), Stream::new()),
-        ]);
-        let pending = VecDeque::from([
-            (1, SubstreamDirection::Inbound),
-            (2, SubstreamDirection::Inbound),
-        ]);
-        let mut resets = Vec::new();
-        remove_pending_streams(&mut streams, 7, pending, |id| resets.push(id));
-        assert_eq!(resets, vec![1]);
-        assert_eq!(streams.len(), 1);
-        assert!(streams.contains_key(&(7, Some(3))));
+        let _host = test_host::enter();
+        let (connection, claimed) = open_test_stream(3);
+        let id = connection.0;
+        connection_stream_opened(id, 1, 0);
+        connection_stream_opened(id, 2, 0);
+        stream_reset(id, 2, Box::from(&b"peer reset"[..]), None);
+        drop(connection);
+        assert_eq!(test_host::take_calls(), [Call::ResetStream(id, 1)]);
+        {
+            let state = STATE.try_lock().unwrap();
+            assert!(!state.streams.contains_key(&(id, Some(1))));
+            assert!(!state.streams.contains_key(&(id, Some(2))));
+            assert!(state.streams.contains_key(&(id, Some(3))));
+        }
+        drop(claimed);
+        assert_eq!(
+            test_host::take_calls(),
+            [Call::ResetStream(id, 3), Call::ResetConnection(id)]
+        );
     }
 
     #[test]
@@ -1634,54 +1745,43 @@ mod webtransport_tests {
 
     #[test]
     fn stopping_the_send_half_preserves_a_later_receive_reset() {
+        let _host = test_host::enter();
         for (stream_id, code) in [(1, Some(6)), (2, Some(u32::MAX)), (3, None)] {
-            let key = (u32::MAX, Some(stream_id));
+            let (connection, mut stream) = open_test_stream(stream_id);
+            let id = connection.0;
+            stream_writable_bytes(id, stream_id, 42);
+            assert!(stream_update_ready(&mut stream));
             {
-                let mut state = STATE.try_lock().unwrap();
-                state.streams.insert(key, Stream::new());
-                state.connections.insert(
-                    key.0,
-                    Connection {
-                        accept_substreams: true,
-                        webtransport: true,
-                        inner: initial_multistream_state(true),
-                        something_happened: event_listener::Event::new(),
-                    },
-                );
+                let io = PLATFORM_REF
+                    .read_write_access(pin::Pin::new(&mut stream))
+                    .unwrap();
+                assert_eq!(io.write_bytes_queueable, Some(42));
             }
-            stream_writable_bytes(key.0, stream_id, 42);
-            {
-                let mut state = STATE.try_lock().unwrap();
-                let stream = state.streams.get_mut(&key).unwrap();
-                assert_eq!(stream.writable_bytes, Some(42));
-                stream.writability_changed = false;
-            }
-            stream_send_closed(key.0, stream_id);
+            stream_send_closed(id, stream_id);
             // An in-flight credit notification cannot reopen the send half.
-            stream_writable_bytes(key.0, stream_id, 1);
+            stream_writable_bytes(id, stream_id, 1);
+            assert!(stream_update_ready(&mut stream));
             {
-                let state = STATE.try_lock().unwrap();
-                let stream = state.streams.get(&key).unwrap();
-                assert!(stream.writability_changed);
-                assert_eq!(stream.writable_bytes, None);
-                assert!(!stream.read_closed);
-                assert!(stream.reset.is_none());
+                let io = PLATFORM_REF
+                    .read_write_access(pin::Pin::new(&mut stream))
+                    .unwrap();
+                assert!(io.write_bytes_queueable.is_none());
+                assert!(io.expected_incoming_bytes.is_some());
             }
-            stream_reset(key.0, stream_id, Box::from(&b"reset by peer"[..]), code);
-            connection_reset(key.0, Box::from(&b"session closed"[..]));
-            STATE
-                .try_lock()
-                .unwrap()
-                .connections
-                .remove(&key.0)
-                .unwrap();
-            let stream = STATE.try_lock().unwrap().streams.remove(&key).unwrap();
-            let error = stream.reset.unwrap();
-            assert_eq!(alloc::string::ToString::to_string(&error), "reset by peer");
+            stream_reset(id, stream_id, Box::from(&b"reset by peer"[..]), code);
+            connection_reset(id, Box::from(&b"session closed"[..]));
+            assert!(stream_update_ready(&mut stream));
+            let Err(error) = PLATFORM_REF.read_write_access(pin::Pin::new(&mut stream)) else {
+                panic!("expected the peer's stream reset");
+            };
+            assert_eq!(error.to_string(), "reset by peer");
             assert_eq!(
                 smoldot_light::platform::StreamError::remote_reset_code(&error),
                 code
             );
+            drop(stream);
+            drop(connection);
+            assert!(test_host::take_calls().is_empty());
         }
     }
 }

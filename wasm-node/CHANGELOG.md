@@ -4,8 +4,8 @@
 
 ### Added
 
-- Add raw WebTransport connections to the browser platform, with pinned server certificates and independently closable stream directions. These connections have no libp2p handshake or framing. The light client does not dial them automatically, and Node.js and Deno do not support them. The new `ClientOptions.forbidWebTransport` turns them off.
-- Add the `platform::StreamError` trait, which stream errors implement. Its `remote_reset_code` method returns the application error code with which the remote reset the stream, when the platform knows it, and defaults to `None`. The browser platform reports the codes of WebTransport resets when the browser does.
+- Add raw WebTransport connections to the browser platform, with pinned server certificates. A peer FIN ends reads after buffered data is consumed. A peer `STOP_SENDING` ends writes and leaves reads open. On a peer `RESET_STREAM`, smoldot fails both directions of that stream. These connections have no libp2p handshake or framing. The light client does not dial them automatically, and Node.js and Deno do not support them. The new `ClientOptions.forbidWebTransport` turns them off.
+- Add the `platform::StreamError` trait, which stream errors implement. Its `remote_reset_code` method returns the application error code with which the remote reset the stream, when the platform knows it, and defaults to `None`. For WebTransport, it reports the peer's `RESET_STREAM` code when the browser provides one.
 
 ### Changed
 
@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Fix a possible stall in Wasm streams when a read leaves enough buffered bytes for the next protocol step.
 - When a chain is added several times, the statement topic filter covers the subscriptions of all its handles. ([#3462](https://github.com/paritytech/smoldot/pull/3462); fixes [#3447](https://github.com/paritytech/smoldot/issues/3447))
 - `ext_storage_clear_prefix` now ignores a prefix that starts with `:child_storage:`, as Substrate does. Before, such a call deleted the root entry of a child trie from the main trie while the child trie kept its content. ([#3456](https://github.com/paritytech/smoldot/pull/3456))
 

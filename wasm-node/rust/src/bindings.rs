@@ -52,6 +52,9 @@
 
 use alloc::boxed::Box;
 
+#[cfg(test)]
+pub(crate) mod test_host;
+
 #[link(wasm_import_module = "smoldot")]
 unsafe extern "C" {
     /// Must stop the execution immediately. The message is a UTF-8 string found in the memory of
