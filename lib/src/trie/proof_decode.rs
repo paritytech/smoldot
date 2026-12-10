@@ -190,6 +190,10 @@ where
     let mut unvisited_proof_entries =
         (0..entries_by_merkle_value.len()).collect::<hashbrown::HashSet<_, fnv::FnvBuildHasher>>();
 
+    // Counts nodes across all trie roots, including those of tries later discarded, so that
+    // failing tries can't each get a fresh budget.
+    let mut num_visited_nodes: usize = 0;
+
     // We repeat this operation for every trie root.
     for trie_root_hash in trie_roots {
         struct StackEntry<'a> {
@@ -395,9 +399,10 @@ where
                 break;
             }
 
-            if entries.len() >= proof_as_ref.len() {
+            if num_visited_nodes >= proof_as_ref.len() {
                 return Err(Error::TooManyEntries);
             }
+            num_visited_nodes += 1;
 
             // Add an entry for this node in the final list of entries.
             entries.push(Entry {
@@ -1495,7 +1500,7 @@ pub enum Error {
     UnusedProofEntry,
     /// The same entry has been found multiple times in the proof.
     DuplicateProofEntry,
-    /// The proof expands to more trie nodes than the number of input items.
+    /// Decoding the proof visits more trie nodes than its length in bytes.
     TooManyEntries,
 }
 
