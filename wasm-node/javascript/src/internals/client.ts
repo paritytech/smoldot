@@ -76,10 +76,11 @@ export interface Connection {
      * must be called again. If only a substream is shut down, the `onStreamReset` and `onMessage`
      * callbacks must not be called again with that substream.
      *
-     * For WebTransport, `graceful` lets queued writes finish after remote FIN and
-     * `closeSend`, within the transport's drain budget and timeout. Callbacks stop immediately.
+     * For WebTransport, a stream whose remote FIN has been received and whose sending side has
+     * been closed with `closeSend` keeps sending its queued writes, within the transport's drain
+     * budget and timeout. Callbacks stop immediately.
      */
-    reset(streamId?: number, graceful?: boolean): void;
+    reset(streamId?: number): void;
 
     /**
      * Queues data to be sent on the given connection.
@@ -405,7 +406,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
             }
             case "connection-reset": {
                 const connection = state.connections.get(event.connectionId)!;
-                connection.reset(undefined, event.graceful);
+                connection.reset();
                 state.connections.delete(event.connectionId);
                 break;
             }
@@ -416,7 +417,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
             }
             case "connection-stream-reset": {
                 const connection = state.connections.get(event.connectionId)!;
-                connection.reset(event.streamId, event.graceful);
+                connection.reset(event.streamId);
                 break;
             }
             case "stream-send": {

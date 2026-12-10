@@ -786,22 +786,20 @@ function connectWebTransport(config: ConnectionConfig): Connection {
     };
 
     return {
-        reset: (streamId?: number, graceful = false) => {
+        reset: (streamId?: number) => {
             if (streamId === undefined) {
-                if (graceful) {
-                    connectionDropped = true;
-                    // Queued writes keep the session alive after Rust drops its final handle.
-                    void Promise.all(Array.from(drainingStreams)).then(() => stop());
-                } else {
-                    // Also cancels a reset report that is still pending.
-                    connectionDropped = true;
+                // Also cancels a reset report that is still pending. Queued writes of draining
+                // streams keep the session alive after Rust drops its final handle.
+                connectionDropped = true;
+                if (drainingStreams.size === 0)
                     stop();
-                }
+                else
+                    void Promise.all(Array.from(drainingStreams)).then(() => stop());
                 return;
             }
             const stream = streams.get(streamId);
             if (!stream) return;
-            if (!graceful || !stream.readClosed || !stream.writeClosing ||
+            if (!stream.readClosed || !stream.writeClosing ||
                 drainingStreams.size >= maxDrainingStreams) {
                 disposeStream(streamId, stream);
                 return;
