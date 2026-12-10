@@ -1313,8 +1313,7 @@ impl CipherState {
                     // No more encrypted data to return.
 
                     // Update the MAC with the length of the associated data and input data.
-                    let mut block =
-                        poly1305::universal_hash::generic_array::GenericArray::default();
+                    let mut block = poly1305::Block::default();
                     block[..8].copy_from_slice(
                         &u64::try_from(associated_data_len).unwrap().to_le_bytes(),
                     );
@@ -1418,7 +1417,7 @@ impl CipherState {
         );
 
         // Update the MAC with the length of the associated data and input data.
-        let mut block = poly1305::universal_hash::generic_array::GenericArray::default();
+        let mut block = poly1305::Block::default();
         block[..8].copy_from_slice(&u64::try_from(associated_data.len()).unwrap().to_le_bytes());
         block[8..].copy_from_slice(
             &u64::try_from(message_data.len() - 16)
@@ -1432,7 +1431,7 @@ impl CipherState {
         let obtained_mac_bytes = &message_data[message_data.len() - 16..];
         if poly1305::universal_hash::UniversalHash::verify(
             mac,
-            poly1305::universal_hash::generic_array::GenericArray::from_slice(obtained_mac_bytes),
+            &poly1305::Tag::try_from(obtained_mac_bytes).unwrap_or_else(|_| unreachable!()),
         )
         .is_err()
         {
@@ -1440,15 +1439,14 @@ impl CipherState {
         }
 
         // Only after the MAC has been verified, we copy the data and decrypt it.
-        // This function returns an error if the cipher stream is exhausted. Because we recreate
+        // This function panics if the cipher stream is exhausted. Because we recreate
         // a cipher stream every time we encode a message, and a message is maximum 2^16 bytes,
         // this can't happen.
         chacha20::cipher::StreamCipher::apply_keystream_b2b(
             &mut cipher,
             &message_data[..message_data.len() - 16],
             destination,
-        )
-        .unwrap_or_else(|_| unreachable!());
+        );
 
         // Increment the nonce by 1.
         (self.nonce, self.nonce_has_overflowed) = self.nonce.overflowing_add(1);
@@ -1465,8 +1463,8 @@ impl CipherState {
             };
 
             <chacha20::ChaCha20 as chacha20::cipher::KeyIvInit>::new(
-                chacha20::cipher::generic_array::GenericArray::from_slice(&self.key[..]),
-                chacha20::cipher::generic_array::GenericArray::from_slice(&nonce[..]),
+                <&chacha20::Key>::try_from(&self.key[..]).unwrap_or_else(|_| unreachable!()),
+                &chacha20::Nonce::from(nonce),
             )
         };
 
@@ -1475,7 +1473,7 @@ impl CipherState {
             chacha20::cipher::StreamCipher::apply_keystream(&mut cipher, &mut *mac_key);
             chacha20::cipher::StreamCipherSeek::seek(&mut cipher, 64);
             <poly1305::Poly1305 as poly1305::universal_hash::KeyInit>::new(
-                poly1305::universal_hash::generic_array::GenericArray::from_slice(&*mac_key),
+                <&poly1305::Key>::try_from(&mac_key[..]).unwrap_or_else(|_| unreachable!()),
             )
         };
 
