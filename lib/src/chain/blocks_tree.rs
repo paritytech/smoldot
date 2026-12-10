@@ -202,8 +202,10 @@ impl<T> NonFinalizedTree<T> {
                     finalized_block_epoch_information,
                     finalized_next_epoch_transition,
                     slots_per_epoch,
+                    slot_duration,
                 } => FinalizedConsensus::Babe {
                     slots_per_epoch,
+                    slot_duration,
                     block_epoch_information: finalized_block_epoch_information.map(Arc::from),
                     next_epoch_transition: Arc::from(finalized_next_epoch_transition),
                 },
@@ -305,8 +307,10 @@ impl<T> NonFinalizedTree<T> {
                     block_epoch_information,
                     next_epoch_transition,
                     slots_per_epoch,
+                    slot_duration,
                 } => chain_information::ChainInformationConsensusRef::Babe {
                     slots_per_epoch: *slots_per_epoch,
+                    slot_duration: *slot_duration,
                     finalized_block_epoch_information: block_epoch_information
                         .as_ref()
                         .map(|info| From::from(&**info)),
@@ -407,10 +411,12 @@ impl<T> NonFinalizedTree<T> {
                     block_epoch_information,
                     next_epoch_transition,
                     slots_per_epoch,
+                    slot_duration,
                 },
                 None,
             ) => chain_information::ChainInformationConsensusRef::Babe {
                 slots_per_epoch: *slots_per_epoch,
+                slot_duration: *slot_duration,
                 finalized_block_epoch_information: block_epoch_information
                     .as_ref()
                     .map(|info| From::from(&**info)),
@@ -418,7 +424,9 @@ impl<T> NonFinalizedTree<T> {
             },
             (
                 FinalizedConsensus::Babe {
-                    slots_per_epoch, ..
+                    slots_per_epoch,
+                    slot_duration,
+                    ..
                 },
                 Some(BlockConsensus::Babe {
                     current_epoch,
@@ -426,6 +434,7 @@ impl<T> NonFinalizedTree<T> {
                 }),
             ) => chain_information::ChainInformationConsensusRef::Babe {
                 slots_per_epoch: *slots_per_epoch,
+                slot_duration: *slot_duration,
                 finalized_block_epoch_information: current_epoch
                     .as_ref()
                     .map(|info| From::from(&**info)),
@@ -560,6 +569,9 @@ enum FinalizedConsensus {
 
         /// See [`chain_information::ChainInformationConsensus::Babe::slots_per_epoch`].
         slots_per_epoch: NonZero<u64>,
+
+        /// See [`chain_information::ChainInformationConsensus::Babe::slot_duration`].
+        slot_duration: Option<NonZero<u64>>,
     },
 }
 
