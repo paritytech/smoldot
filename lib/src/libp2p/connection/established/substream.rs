@@ -414,6 +414,8 @@ where
                         // multistream-select protocol error is due to the fact that the remote
                         // assumes that the multistream-select negotiation always succeeds. As such,
                         // we treat this situation as "negotiation has failed gracefully".
+                        // Nothing else might wake the substream up to close it.
+                        read_write.wake_up_asap();
                         (Some(SubstreamInner::InboundFailed), None)
                     }
                     Err(err) => (
@@ -2096,6 +2098,32 @@ mod tests {
         // The remote stops reading, for example with a `STOP_SENDING`, before the response is sent.
         substream.respond_in_request(Ok(vec![1; 16])).unwrap();
         let (substream, None, _) = step_with_write(substream, Vec::new(), true, false) else {
+            panic!()
+        };
+        assert!(substream.is_none());
+    }
+
+    #[test]
+    fn rejected_inbound_closes_after_remote_gives_up() {
+        let negotiation = [&b"\x13/multistream/1.0.0\n"[..], &b"\x05/foo\n"[..]].concat();
+        let (Some(mut substream), Some(Event::InboundNegotiated(_)), _) =
+            step(Substream::ingoing(64), negotiation, false)
+        else {
+            panic!()
+        };
+        substream.reject_inbound();
+        let (Some(substream), None, read_write) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+        assert_eq!(read_write.write_buffers.concat(), b"\x03na\n");
+
+        // The remote gives up by closing its writing side. Platforms don't wake a substream up
+        // after the end of its data, so the substream must ask for it to finish closing.
+        let (Some(substream), None, read_write) = step(substream, Vec::new(), true) else {
+            panic!()
+        };
+        assert_eq!(read_write.wake_up_after, Some(Duration::ZERO));
+        let (substream, None, _) = step(substream, Vec::new(), true) else {
             panic!()
         };
         assert!(substream.is_none());
