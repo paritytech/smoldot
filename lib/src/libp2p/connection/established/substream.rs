@@ -1048,12 +1048,22 @@ where
                 // to send back.
                 read_write.write_from_vec_deque(&mut payload_out);
                 if payload_out.is_empty() {
-                    if let Ok(Some(ping)) = read_write.incoming_bytes_take(32) {
-                        payload_out.extend(ping);
+                    match read_write.incoming_bytes_take(32) {
+                        Ok(Some(ping)) => payload_out.extend(ping),
+                        Ok(None) => {}
+                        // The remote won't send pings anymore. Close our side as well, as
+                        // otherwise the substream would stay half-open forever.
+                        Err(read_write::IncomingBytesTakeError::ReadClosed) => {
+                            read_write.close_write()
+                        }
                     }
                 }
 
-                (Some(SubstreamInner::PingIn { payload_out }), None)
+                if read_write.is_dead() {
+                    (None, None)
+                } else {
+                    (Some(SubstreamInner::PingIn { payload_out }), None)
+                }
             }
 
             SubstreamInner::PingOutFailed { mut queued_pings } => {
@@ -1984,4 +1994,63 @@ pub enum BitswapInClosedErr {
     SubstreamClosed,
     /// Substream has been reset.
     SubstreamReset,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, InboundTy, Substream};
+    use crate::libp2p::read_write::ReadWrite;
+    use core::time::Duration;
+
+    fn step(
+        substream: Substream<Duration>,
+        incoming_buffer: Vec<u8>,
+        read_closed: bool,
+    ) -> (
+        Option<Substream<Duration>>,
+        Option<Event>,
+        ReadWrite<Duration>,
+    ) {
+        let mut read_write = ReadWrite {
+            now: Duration::ZERO,
+            incoming_buffer,
+            expected_incoming_bytes: if read_closed { None } else { Some(0) },
+            read_bytes: 0,
+            write_buffers: Vec::new(),
+            write_bytes_queued: 0,
+            write_bytes_queueable: Some(4096),
+            wake_up_after: None,
+        };
+        let (substream, event) = substream.read_write(&mut read_write);
+        (substream, event, read_write)
+    }
+
+    #[test]
+    fn inbound_ping_ends_after_remote_closes() {
+        let negotiation = [&b"\x13/multistream/1.0.0\n"[..], &b"\x0c/ping/1.0.0\n"[..]].concat();
+        let (Some(mut substream), Some(Event::InboundNegotiated(protocol)), _) =
+            step(Substream::ingoing(64), negotiation, false)
+        else {
+            panic!()
+        };
+        assert_eq!(protocol, "/ping/1.0.0");
+        substream.accept_inbound(InboundTy::Ping);
+        let (Some(substream), None, _) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+
+        // A ping is echoed, then the remote closes its writing side.
+        let (Some(substream), None, _) = step(substream, vec![7; 32], false) else {
+            panic!()
+        };
+        let (Some(substream), None, read_write) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+        assert_eq!(read_write.write_buffers.concat(), vec![7; 32]);
+        let (substream, None, read_write) = step(substream, Vec::new(), true) else {
+            panic!()
+        };
+        assert!(read_write.write_bytes_queueable.is_none());
+        assert!(substream.is_none());
+    }
 }
