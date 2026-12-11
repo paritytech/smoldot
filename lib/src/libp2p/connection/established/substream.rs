@@ -878,7 +878,9 @@ where
             ),
             SubstreamInner::RequestInApiWait => (Some(SubstreamInner::RequestInApiWait), None),
             SubstreamInner::RequestInRespond { mut response } => {
-                if response.is_empty() {
+                // The remote can stop reading before the end of the response, for example with
+                // a `STOP_SENDING`, in which case the rest can never be sent.
+                if response.is_empty() || read_write.write_bytes_queueable.is_none() {
                     read_write.close_write();
                     (None, None)
                 } else {
@@ -2011,6 +2013,19 @@ mod tests {
         Option<Event>,
         ReadWrite<Duration>,
     ) {
+        step_with_write(substream, incoming_buffer, read_closed, true)
+    }
+
+    fn step_with_write(
+        substream: Substream<Duration>,
+        incoming_buffer: Vec<u8>,
+        read_closed: bool,
+        write_open: bool,
+    ) -> (
+        Option<Substream<Duration>>,
+        Option<Event>,
+        ReadWrite<Duration>,
+    ) {
         let mut read_write = ReadWrite {
             now: Duration::ZERO,
             incoming_buffer,
@@ -2018,7 +2033,7 @@ mod tests {
             read_bytes: 0,
             write_buffers: Vec::new(),
             write_bytes_queued: 0,
-            write_bytes_queueable: Some(4096),
+            write_bytes_queueable: if write_open { Some(4096) } else { None },
             wake_up_after: None,
         };
         let (substream, event) = substream.read_write(&mut read_write);
@@ -2051,6 +2066,38 @@ mod tests {
             panic!()
         };
         assert!(read_write.write_bytes_queueable.is_none());
+        assert!(substream.is_none());
+    }
+
+    #[test]
+    fn inbound_request_ends_when_remote_stops_reading_the_response() {
+        let negotiation = [&b"\x13/multistream/1.0.0\n"[..], &b"\x05/req\n"[..]].concat();
+        let (Some(mut substream), Some(Event::InboundNegotiated(_)), _) =
+            step(Substream::ingoing(64), negotiation, false)
+        else {
+            panic!()
+        };
+        substream.accept_inbound(InboundTy::Request {
+            request_max_size: Some(64),
+        });
+        let (Some(substream), None, _) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+        let (Some(substream), None, read_write) = step(substream, b"\x03req".to_vec(), true) else {
+            panic!()
+        };
+        let (Some(mut substream), Some(Event::RequestIn { request }), _) =
+            step(substream, read_write.incoming_buffer, true)
+        else {
+            panic!()
+        };
+        assert_eq!(request, b"req");
+
+        // The remote stops reading, for example with a `STOP_SENDING`, before the response is sent.
+        substream.respond_in_request(Ok(vec![1; 16])).unwrap();
+        let (substream, None, _) = step_with_write(substream, Vec::new(), true, false) else {
+            panic!()
+        };
         assert!(substream.is_none());
     }
 }
