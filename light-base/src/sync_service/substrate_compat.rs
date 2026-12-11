@@ -1555,50 +1555,14 @@ pub(super) async fn start_substrate_compatible_chain<TPlat: PlatformRef>(
             }
 
             WakeUpReason::WarpSyncTakingLongTimeWarning => {
-                match task
-                    .sync
-                    .as_mut()
-                    .unwrap_or_else(|| unreachable!())
-                    .status()
-                {
-                    all::Status::Sync => {}
-                    all::Status::WarpSyncFragments {
-                        source: None,
-                        finalized_block_hash,
-                        finalized_block_number,
-                    } => {
-                        log!(
-                            &task.platform,
-                            Warn,
-                            &task.log_target,
-                            format!(
-                                "GrandPa warp sync idle at block #{} (0x{})",
-                                finalized_block_number,
-                                HashDisplay(&finalized_block_hash)
-                            ),
-                        );
+                let sync = task.sync.as_ref().unwrap_or_else(|| unreachable!());
+                match warp_sync_warning(task.bootstrap_complete, sync.status()) {
+                    Some(message) => log!(&task.platform, Warn, &task.log_target, message),
+                    None => {
+                        task.warp_sync_taking_long_time_warning =
+                            future::Either::Right(future::pending()).fuse();
                     }
-                    all::Status::WarpSyncFragments {
-                        finalized_block_hash,
-                        finalized_block_number,
-                        ..
-                    }
-                    | all::Status::WarpSyncChainInformation {
-                        finalized_block_hash,
-                        finalized_block_number,
-                    } => {
-                        log!(
-                            &task.platform,
-                            Warn,
-                            &task.log_target,
-                            format!(
-                                "GrandPa warp sync in progress. Block: #{} (0x{}).",
-                                finalized_block_number,
-                                HashDisplay(&finalized_block_hash)
-                            )
-                        );
-                    }
-                };
+                }
             }
 
             WakeUpReason::ModeDecisionDeadline => match task.mode {
@@ -1956,6 +1920,42 @@ fn commit_all_forks_only<TPlat: PlatformRef>(task: &mut Task<TPlat>) {
         .set_warp_completion_suppressed(false);
 }
 
+/// Warning about a warp sync that is slow to bootstrap the chain. `None` once the chain has
+/// bootstrapped, by warp sync or by following finality: a warp sync left over is not a stall.
+fn warp_sync_warning(
+    bootstrap_complete: bool,
+    status: all::Status<'_, (libp2p::PeerId, codec::Role)>,
+) -> Option<String> {
+    if bootstrap_complete {
+        return None;
+    }
+    match status {
+        all::Status::Sync => None,
+        all::Status::WarpSyncFragments {
+            source: None,
+            finalized_block_hash,
+            finalized_block_number,
+        } => Some(format!(
+            "GrandPa warp sync idle at block #{} (0x{})",
+            finalized_block_number,
+            HashDisplay(&finalized_block_hash)
+        )),
+        all::Status::WarpSyncFragments {
+            finalized_block_hash,
+            finalized_block_number,
+            ..
+        }
+        | all::Status::WarpSyncChainInformation {
+            finalized_block_hash,
+            finalized_block_number,
+        } => Some(format!(
+            "GrandPa warp sync in progress. Block: #{} (0x{}).",
+            finalized_block_number,
+            HashDisplay(&finalized_block_hash)
+        )),
+    }
+}
+
 /// Height of the highest block proven finalized by the warp sync in progress. Falls back to the
 /// finalized block of the chain when no warp sync is in progress.
 fn warp_sync_finalized_number(
@@ -2151,6 +2151,19 @@ mod tests {
         let _ = add_peer(&mut sync, 100);
         let _ = sync.abort_in_flight_warp_requests();
         assert!(warp_sync_can_proceed(&sync));
+    }
+
+    // Following finality can finish the bootstrap with the warp sync still idle.
+    #[test]
+    fn no_warp_sync_warning_once_bootstrapped() {
+        let mut sync = fresh_sync();
+        let _ = add_peer(&mut sync, 10);
+        assert!(matches!(
+            sync.status(),
+            Status::WarpSyncFragments { source: None, .. }
+        ));
+        assert!(warp_sync_warning(false, sync.status()).is_some());
+        assert_eq!(warp_sync_warning(true, sync.status()), None);
     }
 
     #[test]
