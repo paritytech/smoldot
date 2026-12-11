@@ -1936,7 +1936,7 @@ fn warp_sync_warning(
             finalized_block_hash,
             finalized_block_number,
         } => Some(format!(
-            "GrandPa warp sync idle at block #{} (0x{})",
+            "GrandPa warp sync idle at block #{} ({})",
             finalized_block_number,
             HashDisplay(&finalized_block_hash)
         )),
@@ -1949,7 +1949,7 @@ fn warp_sync_warning(
             finalized_block_hash,
             finalized_block_number,
         } => Some(format!(
-            "GrandPa warp sync in progress. Block: #{} (0x{}).",
+            "GrandPa warp sync in progress. Block: #{} ({}).",
             finalized_block_number,
             HashDisplay(&finalized_block_hash)
         )),
@@ -2164,6 +2164,17 @@ mod tests {
         ));
         assert!(warp_sync_warning(false, sync.status()).is_some());
         assert_eq!(warp_sync_warning(true, sync.status()), None);
+    }
+
+    #[test]
+    fn warp_sync_warning_prefixes_the_hash_once() {
+        let mut sync = fresh_sync();
+        let _ = add_peer(&mut sync, 10);
+        let warning = warp_sync_warning(false, sync.status()).unwrap();
+        assert!(
+            warning.contains("(0x") && !warning.contains("0x0x"),
+            "{warning}"
+        );
     }
 
     #[test]
