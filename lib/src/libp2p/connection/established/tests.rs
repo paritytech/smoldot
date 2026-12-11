@@ -307,6 +307,7 @@ fn successful_request() {
     let substream_id = connections.alice.add_request(
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
+        connections.now,
         Duration::from_secs(5),
         1024,
         (),
@@ -369,6 +370,7 @@ fn refused_request() {
     let substream_id = connections.alice.add_request(
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
+        connections.now,
         Duration::from_secs(5),
         1024,
         (),
@@ -432,6 +434,7 @@ fn request_protocol_not_supported() {
     let substream_id = connections.alice.add_request(
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
+        connections.now,
         Duration::from_secs(5),
         1024,
         (),
@@ -476,6 +479,7 @@ fn request_timeout() {
     let substream_id = connections.alice.add_request(
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
+        connections.now,
         Duration::from_secs(5),
         1024,
         (),
@@ -1116,4 +1120,78 @@ fn bitswap_multiple_messages() {
     }
 
     assert_eq!(received, messages);
+}
+
+/// Runs an outgoing request whose response arrives in `chunks` pieces, one every `interval`, and
+/// returns its outcome. The substream is also polled when it asks to be woken up.
+fn chunked_response(
+    timeout: Duration,
+    interval: Duration,
+    chunks: usize,
+) -> Result<Vec<u8>, RequestError> {
+    let response = vec![0xab; 8 * chunks];
+    let mut pieces = response.chunks(8);
+    let mut incoming = [0x13]
+        .iter()
+        .chain(b"/multistream/1.0.0\n")
+        .chain(&[0x06])
+        .chain(b"proto\n")
+        .copied()
+        .chain(crate::util::leb128::encode_usize(response.len()))
+        .collect::<Vec<_>>();
+
+    let mut substream = super::substream::Substream::request_out(
+        "proto".to_owned(),
+        Duration::ZERO,
+        timeout,
+        Some(b"request".to_vec()),
+        1024,
+    );
+    let mut now = Duration::ZERO;
+    let mut next_piece = interval;
+    loop {
+        let mut read_write = ReadWrite {
+            now,
+            incoming_buffer: mem::take(&mut incoming),
+            expected_incoming_bytes: Some(0),
+            read_bytes: 0,
+            write_buffers: Vec::new(),
+            write_bytes_queued: 0,
+            write_bytes_queueable: Some(4096),
+            wake_up_after: None,
+        };
+        let (next, event) = substream.read_write(&mut read_write);
+        if let Some(super::substream::Event::Response { response }) = event {
+            return response;
+        }
+        assert!(event.is_none());
+        substream = next.unwrap();
+        incoming = read_write.incoming_buffer;
+        now = cmp::min(
+            next_piece,
+            read_write.wake_up_after.unwrap() + Duration::from_nanos(1),
+        );
+        if now == next_piece {
+            incoming.extend_from_slice(pieces.next().unwrap_or_default());
+            next_piece += interval;
+        }
+    }
+}
+
+#[test]
+fn request_timeout_spares_a_slow_but_steady_response() {
+    let response = chunked_response(Duration::from_secs(5), Duration::from_secs(3), 5);
+    assert_eq!(response.unwrap(), vec![0xab; 40]);
+}
+
+#[test]
+fn request_timeout_fails_a_stalled_response() {
+    let response = chunked_response(Duration::from_secs(5), Duration::from_secs(6), 5);
+    assert!(matches!(response, Err(RequestError::Timeout)));
+}
+
+#[test]
+fn request_timeout_bounds_a_steady_response() {
+    let response = chunked_response(Duration::from_secs(5), Duration::from_secs(3), 10);
+    assert!(matches!(response, Err(RequestError::Timeout)));
 }

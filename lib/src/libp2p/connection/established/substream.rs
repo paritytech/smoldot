@@ -31,11 +31,15 @@ use crate::{
 
 use alloc::{borrow::ToOwned as _, collections::VecDeque, string::String, vec::Vec};
 use core::{
-    fmt, mem,
+    cmp, fmt, mem,
     num::NonZero,
     ops::{Add, Sub},
     time::Duration,
 };
+
+/// An outgoing request fails once its response has gone the request timeout without progressing,
+/// or after this many request timeouts in total.
+const MAX_REQUEST_TIMEOUTS: u32 = 4;
 
 /// State machine containing the state of a single substream of an established connection.
 pub struct Substream<TNow> {
@@ -124,8 +128,15 @@ enum SubstreamInner<TNow> {
 
     /// Outgoing request.
     RequestOut {
-        /// When the request will time out in the absence of response.
+        /// When the request will time out, unless more of the response arrives first.
         timeout: TNow,
+        /// How long the response may go without progress.
+        timeout_duration: Duration,
+        /// Bound on [`SubstreamInner::RequestOut::timeout`], however long the response keeps
+        /// arriving.
+        max_timeout: TNow,
+        /// Length of the incoming buffer when the response last progressed.
+        incoming_len: usize,
         /// State of the protocol negotiation. `None` if the negotiation has finished.
         negotiation: Option<multistream_select::InProgress<String>>,
         /// Request payload to write out.
@@ -310,7 +321,8 @@ where
     /// `Some(&[])` writes a single `0` for the request.
     pub fn request_out(
         requested_protocol: String,
-        timeout: TNow,
+        now: TNow,
+        timeout: Duration,
         request: Option<Vec<u8>>,
         max_response_size: usize,
     ) -> Self {
@@ -329,7 +341,10 @@ where
 
         Substream {
             inner: SubstreamInner::RequestOut {
-                timeout,
+                timeout: now.clone() + timeout,
+                timeout_duration: timeout,
+                max_timeout: now + timeout * MAX_REQUEST_TIMEOUTS,
+                incoming_len: 0,
                 negotiation: Some(negotiation),
                 request: request_payload,
                 response_size: None,
@@ -704,12 +719,24 @@ where
             }
 
             SubstreamInner::RequestOut {
-                timeout,
+                mut timeout,
+                timeout_duration,
+                max_timeout,
+                incoming_len,
                 mut negotiation,
                 mut request,
                 mut response_size,
                 response_max_size,
             } => {
+                // A large response can take longer than the timeout on a slow link, so the
+                // timeout only applies to the response not progressing.
+                if read_write.incoming_buffer.len() != incoming_len {
+                    timeout = cmp::min(
+                        cmp::max(timeout, read_write.now.clone() + timeout_duration),
+                        max_timeout.clone(),
+                    );
+                }
+
                 // Note that this might trigger timeouts for requests whose response is available
                 // in `incoming_buffer`. This is intentional, as from the perspective of
                 // `read_write` the response arrived after the timeout. It is the responsibility
@@ -814,6 +841,9 @@ where
                 (
                     Some(SubstreamInner::RequestOut {
                         timeout,
+                        timeout_duration,
+                        max_timeout,
+                        incoming_len: read_write.incoming_buffer.len(),
                         negotiation,
                         request,
                         response_size,

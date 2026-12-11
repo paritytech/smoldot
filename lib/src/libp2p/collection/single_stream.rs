@@ -290,7 +290,8 @@ where
                 let inner_substream_id = established.add_request(
                     protocol_name,
                     request_data,
-                    now.clone() + timeout,
+                    now.clone(),
+                    timeout,
                     max_response_size,
                     Some(substream_id),
                 );
