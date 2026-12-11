@@ -1699,3 +1699,73 @@ fn multi_stream_close_in_notifications_crossing_remote_fin() {
             .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
     );
 }
+
+/// Same crossing as [`multi_stream_reject_in_notifications_double_send_after_remote_reset`], but
+/// the remote gracefully closes (`FIN`) the substream instead of resetting it. The rejection that
+/// confirms the cancellation then reaches a substream that still exists, already refused.
+#[test]
+fn multi_stream_reject_in_notifications_double_send_after_remote_fin() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let s = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+
+    // The remote's `FIN` is read and the cancellation is pulled, but not yet sent, when Alice
+    // rejects the substream.
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    harness.channel_read_write(Side::Alice, notif_channel);
+    let mut pulled = Vec::new();
+    loop {
+        let (task, message) = harness
+            .alice
+            .task
+            .take()
+            .unwrap()
+            .pull_message_to_coordinator();
+        harness.alice.task = task;
+        match message {
+            Some(m) => pulled.push(m),
+            None => break,
+        }
+    }
+    harness.alice.network.reject_in_notifications(s);
+    harness.deliver_coord_to_conn(Side::Alice);
+
+    // The cancellation reaches the coordinator, which confirms it with a second rejection.
+    for message in pulled {
+        harness
+            .alice
+            .network
+            .inject_connection_message(harness.alice.conn_id, message);
+    }
+    let mut events_final = iter::from_fn(|| harness.alice.network.next_event())
+        .map(|ev| (Side::Alice, ev))
+        .collect::<Vec<_>>();
+    harness.deliver_coord_to_conn(Side::Alice);
+    events_final.extend(harness.pump(true, true));
+    assert!(
+        !events_final
+            .iter()
+            .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
+    );
+}

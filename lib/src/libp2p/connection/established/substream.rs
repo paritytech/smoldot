@@ -1415,6 +1415,9 @@ where
             SubstreamInner::NotificationsInWait { .. } => {
                 self.inner = SubstreamInner::NotificationsInRefused;
             }
+            // The remote closed the substream before the rejection arrived. The coordinator then
+            // confirms the cancellation with a second rejection.
+            SubstreamInner::NotificationsInRefused => {}
             _ => panic!(),
         }
     }
