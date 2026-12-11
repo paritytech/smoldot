@@ -47,22 +47,14 @@ pub(super) fn zstd_decode_if_necessary(
 /// Decompresses the given blob of zstd-compressed data.
 ///
 /// The output data shall not be larger than `max_allowed`, to avoid potential zip bombs.
-fn zstd_decode(mut data: &[u8], max_allowed: usize) -> Result<Vec<u8>, Error> {
-    let mut decoder = ruzstd::decoding::FrameDecoder::new();
-    decoder.init(&mut data).map_err(|_| Error::InvalidZstd)?;
-
-    match decoder.decode_blocks(
-        &mut data,
-        ruzstd::decoding::BlockDecodingStrategy::UptoBytes(max_allowed),
-    ) {
-        Ok(true) => {}
-        Ok(false) => return Err(Error::TooLarge),
+fn zstd_decode(data: &[u8], max_allowed: usize) -> Result<Vec<u8>, Error> {
+    // Only the first frame is decoded. Bytes after it are ignored.
+    let mut out_buf = Vec::new();
+    match zrip::decompress_frame_into(data, &mut out_buf, max_allowed) {
+        Ok(_) => {}
+        Err(zrip::DecompressError::OutputTooSmall) => return Err(Error::TooLarge),
         Err(_) => return Err(Error::InvalidZstd),
     }
-    debug_assert!(decoder.is_finished());
-
-    // When the decoding is finished, `Some` is always guaranteed to be returned.
-    let out_buf = decoder.collect().unwrap();
     debug_assert!(out_buf.len() <= max_allowed);
     Ok(out_buf)
 }

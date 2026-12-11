@@ -1,0 +1,9 @@
+changes:
+  - section: changed
+    description: |
+      The zstd-compressed runtime code is now decompressed with `zrip` instead
+      of `ruzstd`. Compiling a runtime, which happens when a chain is added and
+      after each runtime upgrade, is around 15% faster the first time and 25%
+      faster afterwards.
+fixes: []
+related: []
