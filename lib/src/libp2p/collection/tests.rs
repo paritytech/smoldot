@@ -1696,3 +1696,60 @@ fn multi_stream_respond_in_request_crossing_remote_reset() {
             .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
     );
 }
+
+#[test]
+fn multi_stream_close_out_bitswap_before_open() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob closes a Bitswap substream that the platform hasn't opened yet.
+    let substream_id = harness.bob.network.open_out_bitswap(harness.bob.conn_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+    harness.bob.network.close_out_bitswap(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(_, ev)| matches!(
+            ev,
+            Event::BitswapOutOpenResult { .. }
+                | Event::InboundNegotiated { .. }
+                | Event::StartShutdown { .. }
+                | Event::Shutdown { .. }
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_close_out_notifications_before_open() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob closes a notifications substream that the platform hasn't opened yet. It must not be
+    // negotiated once it opens, as nothing would ever close it.
+    let substream_id = harness.bob.network.open_out_notifications(
+        harness.bob.conn_id,
+        "/test-notif/1.0.0".to_string(),
+        Duration::from_secs(10),
+        b"hello".to_vec(),
+        1024,
+    );
+    harness.deliver_coord_to_conn(Side::Bob);
+    harness.bob.network.close_out_notifications(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(_, ev)| matches!(
+            ev,
+            Event::NotificationsOutResult { .. }
+                | Event::InboundNegotiated { .. }
+                | Event::StartShutdown { .. }
+                | Event::Shutdown { .. }
+        )),
+        "{events:?}"
+    );
+}

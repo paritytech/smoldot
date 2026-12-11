@@ -641,7 +641,7 @@ where
     ///
     /// # Panic
     ///
-    /// Panics if the [`SubstreamId`] doesn't correspond to opened Bitswap substream.
+    /// Panics if the [`SubstreamId`] doesn't correspond to an outbound Bitswap substream.
     ///
     pub fn close_out_bitswap_substream(&mut self, substream_id: SubstreamId) {
         let substream_id = match substream_id.0 {
@@ -649,11 +649,17 @@ where
             _ => panic!(),
         };
 
-        let inner_substream_id = self.out_in_substreams_map.get(&substream_id).unwrap();
+        // The substream might not be open yet. It is then closed as soon as it opens.
+        let substream = match self.out_in_substreams_map.get(&substream_id) {
+            Some(inner_substream_id) => self.in_substreams.get_mut(inner_substream_id).unwrap(),
+            None => self
+                .desired_out_substreams
+                .iter_mut()
+                .find(|s| s.id == substream_id)
+                .unwrap(),
+        };
 
-        self.in_substreams
-            .get_mut(inner_substream_id)
-            .unwrap()
+        substream
             .inner
             .as_mut()
             .unwrap()
@@ -881,15 +887,22 @@ where
             _ => panic!(),
         };
 
-        // The substream might have been reset by the remote, and thus removed from the state
-        // machine, while the `CloseOutNotifications` message was in flight.
-        let Some(inner_substream_id) = self.out_in_substreams_map.get(&substream_id) else {
-            return;
+        // The substream might not be open yet, in which case it is closed as soon as it opens.
+        // It might also have been reset by the remote, and thus removed from the state machine,
+        // while the `CloseOutNotifications` message was in flight.
+        let substream = match self.out_in_substreams_map.get(&substream_id) {
+            Some(inner_substream_id) => self.in_substreams.get_mut(inner_substream_id).unwrap(),
+            None => match self
+                .desired_out_substreams
+                .iter_mut()
+                .find(|s| s.id == substream_id)
+            {
+                Some(substream) => substream,
+                None => return,
+            },
         };
 
-        self.in_substreams
-            .get_mut(inner_substream_id)
-            .unwrap()
+        substream
             .inner
             .as_mut()
             .unwrap()
