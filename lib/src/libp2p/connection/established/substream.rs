@@ -1504,6 +1504,9 @@ where
             | SubstreamInner::NotificationsOut { .. } => {
                 self.inner = SubstreamInner::NotificationsOutClosed;
             }
+            // The opening might have failed while the API was closing the substream, before
+            // having been told about it.
+            SubstreamInner::NotificationsOutNegotiationFailed => {}
             _ => panic!(),
         };
     }

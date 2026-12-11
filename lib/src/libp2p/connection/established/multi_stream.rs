@@ -641,7 +641,8 @@ where
     ///
     /// # Panic
     ///
-    /// Panics if the [`SubstreamId`] doesn't correspond to an outbound Bitswap substream.
+    /// Panics if the [`SubstreamId`] doesn't come from a multi-stream connection, or if it refers
+    /// to a substream that still exists but isn't an outbound Bitswap substream.
     ///
     pub fn close_out_bitswap_substream(&mut self, substream_id: SubstreamId) {
         let substream_id = match substream_id.0 {
@@ -649,14 +650,19 @@ where
             _ => panic!(),
         };
 
-        // The substream might not be open yet. It is then closed as soon as it opens.
+        // The substream might not be open yet, in which case it is closed as soon as it opens.
+        // Its opening might also have failed, and the substream been removed from the state
+        // machine, while the `CloseOutBitswap` message was in flight.
         let substream = match self.out_in_substreams_map.get(&substream_id) {
             Some(inner_substream_id) => self.in_substreams.get_mut(inner_substream_id).unwrap(),
-            None => self
+            None => match self
                 .desired_out_substreams
                 .iter_mut()
                 .find(|s| s.id == substream_id)
-                .unwrap(),
+            {
+                Some(substream) => substream,
+                None => return,
+            },
         };
 
         substream

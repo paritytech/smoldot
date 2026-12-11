@@ -1753,3 +1753,76 @@ fn multi_stream_close_out_notifications_before_open() {
         "{events:?}"
     );
 }
+
+#[test]
+fn multi_stream_close_out_notifications_crossing_open_failure() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob opens a notifications substream, which Alice never accepts.
+    let channel = harness.next_channel_id;
+    let substream_id = harness.bob.network.open_out_notifications(
+        harness.bob.conn_id,
+        "/test-notif/1.0.0".to_string(),
+        Duration::from_secs(10),
+        b"hello".to_vec(),
+        1024,
+    );
+    harness.pump(true, true);
+    assert_eq!(harness.next_channel_id, channel + 1);
+
+    // The opening times out, and Bob closes the substream before having been told about it.
+    harness.now += Duration::from_secs(11);
+    harness.channel_read_write(Side::Bob, channel);
+    harness.bob.network.close_out_notifications(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(
+                ev,
+                Event::NotificationsOutResult { .. }
+                    | Event::StartShutdown { .. }
+                    | Event::Shutdown { .. }
+            )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_close_out_bitswap_crossing_open_failure() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob opens a Bitswap substream, which Alice rejects.
+    let channel = harness.next_channel_id;
+    let substream_id = harness.bob.network.open_out_bitswap(harness.bob.conn_id);
+    let events = harness.pump(true, true);
+    let alice_inbound = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::InboundNegotiated { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report InboundNegotiated");
+    harness.alice.network.reject_inbound(alice_inbound);
+    harness.deliver_coord_to_conn(Side::Alice);
+    harness.channel_read_write(Side::Alice, channel);
+
+    // The opening fails, and Bob closes the substream before having been told about it.
+    harness.channel_read_write(Side::Bob, channel);
+    harness.bob.network.close_out_bitswap(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. })),
+        "{events:?}"
+    );
+}
