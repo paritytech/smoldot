@@ -1528,6 +1528,9 @@ where
             } if close_desired_timeout.is_none() => {
                 *close_desired_timeout = Some(timeout);
             }
+            // The remote closed the substream before the acceptance arrived, and the acceptance
+            // was then dismissed. The close that follows it is dismissed as well.
+            SubstreamInner::NotificationsInRefused => {}
             _ => panic!(),
         };
     }
