@@ -1398,8 +1398,6 @@ impl CipherState {
         message_data: &[u8],
         destination: &mut [u8],
     ) -> Result<(), CipherError> {
-        debug_assert_eq!(destination.len(), message_data.len() - 16);
-
         if self.nonce_has_overflowed {
             return Err(CipherError::NonceOverflow);
         }
@@ -1408,6 +1406,8 @@ impl CipherState {
         if message_data.len() < 16 {
             return Err(CipherError::MissingHmac);
         }
+
+        debug_assert_eq!(destination.len(), message_data.len() - 16);
 
         let (mut cipher, mut mac) = self.prepare(associated_data);
 
@@ -1553,7 +1553,10 @@ struct HkdfOutput {
 mod tests {
     use core::{cmp, mem};
 
-    use super::{Config, NoiseHandshake, NoiseKey, ReadWrite};
+    use super::{
+        CipherError, Config, HandshakeError, HandshakeInProgress, NoiseHandshake, NoiseKey,
+        ReadWrite,
+    };
 
     #[test]
     fn handshake_basic_works() {
@@ -1640,5 +1643,65 @@ mod tests {
         test_with_buffer_sizes(1, 1);
         test_with_buffer_sizes(1, 2048);
         test_with_buffer_sizes(2048, 1);
+    }
+
+    fn step(
+        handshake: HandshakeInProgress,
+        incoming_buffer: Vec<u8>,
+    ) -> Result<(NoiseHandshake, Vec<u8>), HandshakeError> {
+        let mut read_write = ReadWrite {
+            now: 0,
+            incoming_buffer,
+            expected_incoming_bytes: Some(0),
+            read_bytes: 0,
+            write_bytes_queued: 0,
+            write_bytes_queueable: Some(usize::MAX),
+            write_buffers: Vec::new(),
+            wake_up_after: None,
+        };
+        let outcome = handshake.read_write(&mut read_write)?;
+        Ok((outcome, read_write.write_buffers.concat()))
+    }
+
+    #[test]
+    fn message_shorter_than_hmac_is_rejected() {
+        let key = NoiseKey::new(&rand::random(), &rand::random());
+        let new_handshake = |is_initiator| {
+            HandshakeInProgress::new(Config {
+                key: &key,
+                is_initiator,
+                prologue: &[],
+                ephemeral_secret_key: &rand::random(),
+            })
+        };
+        let (NoiseHandshake::InProgress(initiator), message1) =
+            step(new_handshake(true), Vec::new()).unwrap()
+        else {
+            panic!()
+        };
+        let (NoiseHandshake::InProgress(_), message2) =
+            step(new_handshake(false), message1).unwrap()
+        else {
+            panic!()
+        };
+        let (NoiseHandshake::Success { mut cipher, .. }, _) = step(initiator, message2).unwrap()
+        else {
+            panic!()
+        };
+
+        let mut read_write = ReadWrite {
+            now: 0,
+            incoming_buffer: vec![0, 3, 1, 2, 3],
+            expected_incoming_bytes: Some(0),
+            read_bytes: 0,
+            write_bytes_queued: 0,
+            write_bytes_queueable: Some(usize::MAX),
+            write_buffers: Vec::new(),
+            wake_up_after: None,
+        };
+        assert!(matches!(
+            cipher.read_write(&mut read_write),
+            Err(CipherError::MissingHmac)
+        ));
     }
 }
