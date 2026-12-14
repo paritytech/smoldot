@@ -1282,18 +1282,25 @@ where
                         nego_just_succeeded
                             .then_some(Event::BitswapOutOpenResult { result: Ok(()) }),
                     )
+                } else if nego_just_succeeded {
+                    // Even though we already know the remote closed the stream, report open
+                    // success so the upper level code knows the remote speaks the Bitswap
+                    // protocol (i.e., negotiation succeeded).
+                    // The substream stays open until `Event::BitswapOutClose` is reported on the
+                    // next iteration, as the upper level code considers it open until then.
+                    read_write.wake_up_asap();
+                    (
+                        Some(SubstreamInner::BitswapOut {
+                            negotiation,
+                            messages,
+                        }),
+                        Some(Event::BitswapOutOpenResult { result: Ok(()) }),
+                    )
                 } else {
                     // Remote closed the writing side of the stream.
                     (
                         Some(SubstreamInner::BitswapOutClosed),
-                        if nego_just_succeeded {
-                            // Even though we already know the remote closed the stream,
-                            // report open success so the upper level code knows the remote speaks
-                            // the Bitswap protocol (i.e., negotiation succeeded).
-                            // The event `Event::BitswapOutClose` will be reported on the next
-                            // iteration.
-                            Some(Event::BitswapOutOpenResult { result: Ok(()) })
-                        } else if negotiation.is_some() {
+                        if negotiation.is_some() {
                             Some(Event::BitswapOutOpenResult {
                                 result: Err(BitswapOutOpenErr::SubstreamClosed),
                             })
@@ -1987,4 +1994,61 @@ pub enum BitswapInClosedErr {
     SubstreamClosed,
     /// Substream has been reset.
     SubstreamReset,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, Substream};
+    use crate::libp2p::read_write::ReadWrite;
+    use core::time::Duration;
+
+    fn step(
+        substream: Substream<Duration>,
+        incoming_buffer: Vec<u8>,
+        read_closed: bool,
+    ) -> (
+        Option<Substream<Duration>>,
+        Option<Event>,
+        ReadWrite<Duration>,
+    ) {
+        let mut read_write = ReadWrite {
+            now: Duration::ZERO,
+            incoming_buffer,
+            expected_incoming_bytes: if read_closed { None } else { Some(0) },
+            read_bytes: 0,
+            write_buffers: Vec::new(),
+            write_bytes_queued: 0,
+            write_bytes_queueable: Some(4096),
+            wake_up_after: None,
+        };
+        let (substream, event) = substream.read_write(&mut read_write);
+        (substream, event, read_write)
+    }
+
+    #[test]
+    fn bitswap_out_closed_by_remote_during_negotiation_is_reported() {
+        let (Some(substream), None, _) = step(Substream::bitswap_out(), Vec::new(), false) else {
+            panic!()
+        };
+
+        // The remote accepts the protocol and closes its writing side at once.
+        let accept = [
+            &b"\x13/multistream/1.0.0\n"[..],
+            &b"\x14/ipfs/bitswap/1.2.0\n"[..],
+        ]
+        .concat();
+        let (Some(mut substream), Some(Event::BitswapOutOpenResult { result: Ok(()) }), read_write) =
+            step(substream, accept, true)
+        else {
+            panic!()
+        };
+        assert_eq!(read_write.wake_up_after, Some(Duration::ZERO));
+
+        // The substream is open until its closing has been reported.
+        substream.write_bitswap_message_unbounded(vec![1; 4]);
+        let (Some(_), Some(Event::BitswapOutClose { .. }), _) = step(substream, Vec::new(), true)
+        else {
+            panic!()
+        };
+    }
 }
