@@ -1638,3 +1638,61 @@ fn multi_stream_reset_stream_frame_while_inbound_awaits_api() {
         "unexpected events after the late accept: {events:?}"
     );
 }
+
+/// The remote resets a request substream after sending its request, and the response crosses
+/// the reset. The response must be ignored, as it is on a single-stream connection.
+#[test]
+fn multi_stream_respond_in_request_crossing_remote_reset() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    let request_channel = harness.next_channel_id;
+    harness.bob.network.start_request(
+        harness.bob.conn_id,
+        "/test-req/1.0.0".to_string(),
+        Some(b"request".to_vec()),
+        Duration::from_secs(10),
+        1024,
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let alice_inbound = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::InboundNegotiated {
+                substream_id,
+                protocol_name,
+                ..
+            } if *side == Side::Alice && protocol_name == "/test-req/1.0.0" => Some(*substream_id),
+            _ => None,
+        })
+        .expect("Alice should report InboundNegotiated");
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Request {
+            request_max_size: Some(1024),
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let request = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::RequestIn { substream_id, .. } if *side == Side::Alice => Some(*substream_id),
+            _ => None,
+        })
+        .expect("Alice should report RequestIn");
+
+    harness.kill_channel(request_channel);
+    harness
+        .alice
+        .network
+        .respond_in_request(request, Ok(b"response".to_vec()));
+    let events = harness.pump(true, true);
+    assert!(
+        !events
+            .iter()
+            .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
+    );
+}

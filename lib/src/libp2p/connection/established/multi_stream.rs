@@ -938,7 +938,12 @@ where
             _ => return Err(substream::RespondInRequestError::SubstreamClosed),
         };
 
-        let inner_substream_id = self.out_in_substreams_map.get(&substream_id).unwrap();
+        // The substream might have been reset by the remote, and thus removed from the state
+        // machine, while the response was in flight.
+        let inner_substream_id = self
+            .out_in_substreams_map
+            .get(&substream_id)
+            .ok_or(substream::RespondInRequestError::SubstreamClosed)?;
 
         self.in_substreams
             .get_mut(inner_substream_id)
