@@ -805,9 +805,11 @@ fn outbound_substream_close_demanded() {
     match event {
         either::Right(Event::NotificationIn { id, notification }) => {
             assert_eq!(notification, b"notif");
-            connections
-                .bob
-                .close_in_notifications_substream(id, Duration::from_secs(100))
+            assert!(
+                connections
+                    .bob
+                    .close_in_notifications_substream(id, Duration::from_secs(100))
+            );
         }
         _ev => unreachable!("{:?}", _ev),
     }

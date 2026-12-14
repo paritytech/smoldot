@@ -1809,3 +1809,106 @@ fn multi_stream_in_notifications_cancelled_before_answer_is_acknowledged() {
         0
     );
 }
+
+#[test]
+fn multi_stream_in_notifications_closed_by_api_then_remote_is_forgotten() {
+    let mut harness = MultiHarness::new();
+    let (_, bob_sub, alice_sub) = open_accepted_notifications(&mut harness);
+
+    // The API closes the substream, and the remote answers by closing it as well.
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(alice_sub, Duration::from_secs(5));
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
+        "{events:?}"
+    );
+    harness.bob.network.close_out_notifications(bob_sub);
+    let events = harness.pump(true, true);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInClose { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().unacknowledged_closes(),
+        0
+    );
+}
+
+#[test]
+fn in_notifications_closed_by_api_then_remote_is_forgotten() {
+    let mut harness = Harness::new();
+    harness.pump(true, true);
+
+    let bob_sub = harness.bob.network.open_out_notifications(
+        harness.bob.conn_id,
+        "/test-notif/1.0.0".to_string(),
+        Duration::from_secs(10),
+        b"hello".to_vec(),
+        1024,
+    );
+    let events = harness.pump(true, true);
+    let alice_inbound = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::InboundNegotiated { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report InboundNegotiated");
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    let alice_sub = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+    harness
+        .alice
+        .network
+        .accept_in_notifications(alice_sub, b"hi".to_vec(), 1024);
+    harness.pump(true, true);
+
+    // The API closes the substream, and the remote answers by closing it as well.
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(alice_sub, Duration::from_secs(5));
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
+        "{events:?}"
+    );
+    harness.bob.network.close_out_notifications(bob_sub);
+    let events = harness.pump(true, true);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInClose { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().unacknowledged_closes(),
+        0
+    );
+}

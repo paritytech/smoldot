@@ -904,7 +904,12 @@ where
     /// Panics if the [`SubstreamId`] doesn't correspond to a notifications substream, or if the
     /// notifications substream isn't in the appropriate state.
     ///
-    pub fn close_in_notifications_substream(&mut self, substream_id: SubstreamId, timeout: TNow) {
+    /// Returns `true` if an [`Event::NotificationsInClose`] will be generated for this substream.
+    pub fn close_in_notifications_substream(
+        &mut self,
+        substream_id: SubstreamId,
+        timeout: TNow,
+    ) -> bool {
         let substream_id = match substream_id.0 {
             SubstreamIdInner::MultiStream(id) => id,
             _ => panic!(),
@@ -913,7 +918,7 @@ where
         // The substream might have been reset by the remote (and thus removed from the state
         // machine) while the accept and close messages were in flight. See issue #3304.
         let Some(inner_substream_id) = self.out_in_substreams_map.get(&substream_id) else {
-            return;
+            return false;
         };
 
         self.in_substreams
@@ -922,7 +927,7 @@ where
             .inner
             .as_mut()
             .unwrap()
-            .close_in_notifications_substream(timeout);
+            .close_in_notifications_substream(timeout)
     }
 
     /// Responds to an incoming request. Must be called in response to a [`Event::RequestIn`].

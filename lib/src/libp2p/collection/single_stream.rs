@@ -96,6 +96,11 @@ enum SingleStreamConnectionTaskInner<TNow> {
         /// list, or closes a substream in this list, the acceptance/refusal/closing is dismissed.
         notifications_in_close_acknowledgments: VecDeque<established::SubstreamId>,
 
+        /// Inbound notifications substreams that the coordinator has closed. The coordinator
+        /// doesn't acknowledge the [`ConnectionToCoordinatorInner::NotificationsInClose`] of
+        /// these substreams.
+        notifications_in_close_requested: VecDeque<established::SubstreamId>,
+
         /// After a [`ConnectionToCoordinatorInner::BitswapInClose`] is emitted, an entry is
         /// added to this list. If the coordinator sends a
         /// [`CoordinatorToConnectionInner::CloseInBitswap`] for a substream in this list, the
@@ -496,6 +501,7 @@ where
                 SingleStreamConnectionTaskInner::Established {
                     established,
                     notifications_in_close_acknowledgments,
+                    notifications_in_close_requested,
                     ..
                 },
             ) => {
@@ -504,9 +510,10 @@ where
                     .position(|s| *s == substream_id)
                 {
                     notifications_in_close_acknowledgments.remove(idx);
-                } else {
-                    established
-                        .close_in_notifications_substream(substream_id, now.clone() + timeout);
+                } else if established
+                    .close_in_notifications_substream(substream_id, now.clone() + timeout)
+                {
+                    notifications_in_close_requested.push_back(substream_id);
                 }
             }
             (
@@ -650,6 +657,24 @@ where
         )
     }
 
+    /// Returns the number of substreams whose closing is still tracked.
+    #[cfg(test)]
+    pub fn unacknowledged_closes(&self) -> usize {
+        match &self.connection {
+            SingleStreamConnectionTaskInner::Established {
+                notifications_in_close_acknowledgments,
+                notifications_in_close_requested,
+                bitswap_in_close_acknowledgments,
+                ..
+            } => {
+                notifications_in_close_acknowledgments.len()
+                    + notifications_in_close_requested.len()
+                    + bitswap_in_close_acknowledgments.len()
+            }
+            _ => 0,
+        }
+    }
+
     /// Reads data coming from the connection, updates the internal state machine, and writes data
     /// destined to the connection through the [`ReadWrite`].
     ///
@@ -678,6 +703,7 @@ where
                 established,
                 mut outbound_substreams_map,
                 mut notifications_in_close_acknowledgments,
+                mut notifications_in_close_requested,
                 mut bitswap_in_close_acknowledgments,
                 mut inbound_negotiated_cancel_acknowledgments,
             } => match established.read_write(read_write) {
@@ -768,8 +794,14 @@ where
                             );
                         }
                         Some(established::Event::NotificationsInClose { id, outcome, .. }) => {
-                            // TODO: only do this if not sent by API user
-                            notifications_in_close_acknowledgments.push_back(id);
+                            if let Some(idx) = notifications_in_close_requested
+                                .iter()
+                                .position(|s| *s == id)
+                            {
+                                notifications_in_close_requested.remove(idx);
+                            } else {
+                                notifications_in_close_acknowledgments.push_back(id);
+                            }
                             self.pending_messages.push_back(
                                 ConnectionToCoordinatorInner::NotificationsInClose { id, outcome },
                             );
@@ -891,6 +923,7 @@ where
                         established: connection,
                         outbound_substreams_map,
                         notifications_in_close_acknowledgments,
+                        notifications_in_close_requested,
                         bitswap_in_close_acknowledgments,
                         inbound_negotiated_cancel_acknowledgments,
                     };
@@ -1009,6 +1042,7 @@ where
                                         Default::default(),
                                     ), // TODO: capacity?
                                 notifications_in_close_acknowledgments: VecDeque::with_capacity(4),
+                                notifications_in_close_requested: VecDeque::with_capacity(4),
                                 bitswap_in_close_acknowledgments: VecDeque::with_capacity(4),
                                 inbound_negotiated_cancel_acknowledgments:
                                     hashbrown::HashSet::with_capacity_and_hasher(

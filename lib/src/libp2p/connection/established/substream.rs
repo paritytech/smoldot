@@ -1518,24 +1518,27 @@ where
     /// signals to the remote that the substream should be closed. The closing is enforced only
     /// after the given timeout elapses.
     ///
+    /// Returns `true` if an [`Event::NotificationsInClose`] will be generated.
+    ///
     /// # Panic
     ///
     /// Panics if the substream isn't a notifications substream, or if the notifications substream
     /// isn't in the appropriate state.
     ///
-    pub fn close_in_notifications_substream(&mut self, timeout: TNow) {
+    pub fn close_in_notifications_substream(&mut self, timeout: TNow) -> bool {
         match &mut self.inner {
             SubstreamInner::NotificationsIn {
                 close_desired_timeout,
                 ..
             } if close_desired_timeout.is_none() => {
                 *close_desired_timeout = Some(timeout);
+                true
             }
             // The remote closed the substream before the acceptance arrived, and the acceptance
             // was then dismissed. The close that follows it is dismissed as well.
-            SubstreamInner::NotificationsInRefused => {}
+            SubstreamInner::NotificationsInRefused => false,
             _ => panic!(),
-        };
+        }
     }
 
     /// Closes an outgoing Bitswap substream opened after a successful
