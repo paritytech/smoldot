@@ -1788,6 +1788,14 @@ where
                                 }
                             }
                             SubstreamState::Pending => {
+                                // As documented, we must confirm the reception of the event by
+                                // sending back a rejection, as the API user can't anymore.
+                                self.messages_to_connections.push_back((
+                                    connection_id,
+                                    CoordinatorToConnectionInner::RejectInNotifications {
+                                        substream_id: inner_substream_id,
+                                    },
+                                ));
                                 Event::NotificationsInOpenCancel { substream_id }
                             }
                         }

@@ -1769,3 +1769,43 @@ fn multi_stream_reject_in_notifications_double_send_after_remote_fin() {
             .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
     );
 }
+
+#[test]
+fn multi_stream_in_notifications_cancelled_before_answer_is_acknowledged() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInOpen { .. })),
+        "{events:?}"
+    );
+
+    // The remote closes the substream before the API has answered.
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Alice
+            && matches!(ev, Event::NotificationsInOpenCancel { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().unacknowledged_closes(),
+        0
+    );
+}

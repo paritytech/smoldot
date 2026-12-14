@@ -778,6 +778,23 @@ where
         }
     }
 
+    /// Returns the number of substreams whose closing must still be acknowledged by the
+    /// coordinator.
+    #[cfg(test)]
+    pub fn unacknowledged_closes(&self) -> usize {
+        match &self.connection {
+            MultiStreamConnectionTaskInner::Established {
+                notifications_in_close_acknowledgments,
+                bitswap_in_close_acknowledgments,
+                ..
+            } => {
+                notifications_in_close_acknowledgments.len()
+                    + bitswap_in_close_acknowledgments.len()
+            }
+            _ => 0,
+        }
+    }
+
     /// Returns the number of new outbound substreams that the state machine would like to see
     /// opened.
     ///
