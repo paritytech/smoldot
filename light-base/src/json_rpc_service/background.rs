@@ -2744,8 +2744,8 @@ pub(super) async fn run<TPlat: PlatformRef>(
                                     subscription_id,
                                     subscription: runtime_service
                                         .subscribe_all(
-                                            32,
-                                            NonZero::<usize>::new(32)
+                                            128,
+                                            NonZero::<usize>::new(128)
                                                 .unwrap_or_else(|| unreachable!()),
                                         )
                                         .await,
