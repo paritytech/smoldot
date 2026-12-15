@@ -1,4 +1,4 @@
 changes:
   - section: fixed
     description: |
-      A `chainHead_v1_follow` subscription with runtime is no longer stopped when it gets more than 16 blocks at once. This happened when it was opened while smoldot, started less than 32 blocks behind the network, was still catching up with all-forks sync (downloading the missing blocks one by one instead of warp syncing). The subscription's queue is now 128 messages instead of 32.
+      A `chainHead_v1_follow` subscription with runtime is no longer stopped when it gets more than 16 blocks at once. This happened when it was opened while smoldot, started 32 blocks or less behind the network, was still catching up with all-forks sync (downloading the missing blocks one by one instead of warp syncing). The subscription's queue is now 128 messages instead of 32.
