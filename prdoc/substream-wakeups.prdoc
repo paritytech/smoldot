@@ -1,0 +1,13 @@
+changes:
+  - section: fixed
+    description: |
+      An inbound ping substream that the peer closes is now closed too, and a
+      substream refused by smoldot is cleaned up as soon as the peer closes it.
+      Before, both stayed open until the connection ended.
+  - section: fixed
+    description: |
+      A protocol negotiation or a response to a request now ends when the
+      writing side of the substream is closed before everything was sent,
+      instead of waiting forever.
+fixes: []
+related: []
