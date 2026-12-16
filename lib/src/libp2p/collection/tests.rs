@@ -1749,3 +1749,52 @@ fn multi_stream_failed_handshake_crossing_local_shutdown() {
         "{events:?}"
     );
 }
+
+#[test]
+fn multi_stream_handshake_substream_reset_shuts_down() {
+    let mut node = webrtc_dialer_in_handshake();
+    node.task.as_mut().unwrap().reset_substream(&0);
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::RemoteReset,
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_handshake_substream_reset_frame_shuts_down() {
+    let mut node = webrtc_dialer_in_handshake();
+    let mut rw = webrtc_read_write(vec![0x02, 0x08, 0x02]);
+    assert!(matches!(
+        node.task
+            .as_mut()
+            .unwrap()
+            .substream_read_write(&0, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::RemoteReset,
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}

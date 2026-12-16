@@ -944,7 +944,11 @@ where
                 opened_substream: Some((opened_substream, _)),
                 ..
             } if opened_substream == substream_id => {
-                // TODO: the handshake has failed, kill the connection?
+                self.connection = MultiStreamConnectionTaskInner::ShutdownWaitingAck {
+                    initiator: ShutdownInitiator::Remote,
+                    start_shutdown_message_to_send: Some(Some(ShutdownCause::RemoteReset)),
+                    shutdown_finish_message_sent: false,
+                };
             }
             MultiStreamConnectionTaskInner::Handshake {
                 extra_open_substreams,
@@ -1009,10 +1013,7 @@ where
                             .map_err(|err| {
                                 ShutdownCause::HandshakeError(HandshakeError::NoiseHandshake(err))
                             }),
-                        Err(_err) => {
-                            // TODO: not great for diagnostic to just ignore the error; also, the connection should just reset entirely
-                            return SubstreamFate::Reset;
-                        }
+                        Err(_) => Err(ShutdownCause::RemoteReset),
                     }
                 };
 
