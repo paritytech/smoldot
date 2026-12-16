@@ -200,6 +200,10 @@ where
                 user_data: None,
                 framing: webrtc_framing::WebRtcFraming::new(),
             }
+        } else if let Some(desired) = self.desired_out_substreams.pop_front() {
+            // The substreams that the API waits for come first, as the remote can reset the ping
+            // substream every time it is opened.
+            desired
         } else if self.ping_substream.is_none() {
             let out_substream_id = self.next_out_substream_id;
             self.next_out_substream_id += 1;
@@ -212,8 +216,6 @@ where
                 user_data: None,
                 framing: webrtc_framing::WebRtcFraming::new(),
             }
-        } else if let Some(desired) = self.desired_out_substreams.pop_front() {
-            desired
         } else {
             // TODO: reset the new substream
             todo!()
