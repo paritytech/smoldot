@@ -21,8 +21,8 @@ use super::{
         read_write::ReadWrite,
     },
     BitswapOutOpenErr, ConnectionToCoordinator, ConnectionToCoordinatorInner,
-    CoordinatorToConnection, CoordinatorToConnectionInner, NotificationsOutErr, PeerId,
-    ShutdownCause, SubstreamFate, SubstreamId,
+    CoordinatorToConnection, CoordinatorToConnectionInner, HandshakeError, NotificationsOutErr,
+    PeerId, ShutdownCause, SubstreamFate, SubstreamId,
 };
 
 use alloc::{collections::VecDeque, string::ToString as _, sync::Arc};
@@ -128,6 +128,8 @@ enum ShutdownInitiator {
     Coordinator,
     /// [`MultiStreamConnectionTask::reset`] has been called.
     Api,
+    /// The handshake has failed.
+    Remote,
 }
 
 impl<TNow, TSubId> MultiStreamConnectionTask<TNow, TSubId>
@@ -742,7 +744,7 @@ where
             | (
                 CoordinatorToConnectionInner::StartShutdown,
                 MultiStreamConnectionTaskInner::ShutdownWaitingAck {
-                    initiator: ShutdownInitiator::Api,
+                    initiator: ShutdownInitiator::Api | ShutdownInitiator::Remote,
                     ..
                 },
             ) => {
@@ -999,14 +1001,19 @@ where
                 let handshake_outcome = {
                     // The Noise data is not directly the data of the substream. Instead,
                     // everything is wrapped within a Protobuf frame.
-                    let mut with_framing = match handshake_webrtc_framing.read_write(read_write) {
-                        Ok(f) => f,
+                    match handshake_webrtc_framing.read_write(read_write) {
+                        Ok(mut with_framing) => handshake
+                            .take()
+                            .unwrap()
+                            .read_write(&mut with_framing)
+                            .map_err(|err| {
+                                ShutdownCause::HandshakeError(HandshakeError::NoiseHandshake(err))
+                            }),
                         Err(_err) => {
                             // TODO: not great for diagnostic to just ignore the error; also, the connection should just reset entirely
                             return SubstreamFate::Reset;
                         }
-                    };
-                    handshake.take().unwrap().read_write(&mut with_framing)
+                    }
                 };
 
                 match handshake_outcome {
@@ -1014,7 +1021,14 @@ where
                         *handshake = Some(handshake_update);
                         SubstreamFate::Continue
                     }
-                    Err(_err) => return SubstreamFate::Reset, // TODO: /!\
+                    Err(cause) => {
+                        self.connection = MultiStreamConnectionTaskInner::ShutdownWaitingAck {
+                            initiator: ShutdownInitiator::Remote,
+                            start_shutdown_message_to_send: Some(Some(cause)),
+                            shutdown_finish_message_sent: false,
+                        };
+                        SubstreamFate::Reset
+                    }
                     Ok(noise::NoiseHandshake::Success {
                         cipher: _,
                         remote_peer_id,

@@ -18,9 +18,9 @@
 #![cfg(test)]
 
 use super::{
-    Config, ConnectionId, Event, InboundTy, MultiStreamConnectionTask, MultiStreamHandshakeKind,
-    Network, NotificationsOutErr, SingleStreamConnectionTask, SingleStreamHandshakeKind,
-    SubstreamFate, SubstreamId,
+    Config, ConnectionId, Event, HandshakeError, InboundTy, MultiStreamConnectionTask,
+    MultiStreamHandshakeKind, Network, NotificationsOutErr, ShutdownCause,
+    SingleStreamConnectionTask, SingleStreamHandshakeKind, SubstreamFate, SubstreamId,
 };
 use crate::libp2p::{
     connection::{established, noise::NoiseKey},
@@ -1636,5 +1636,116 @@ fn multi_stream_reset_stream_frame_while_inbound_awaits_api() {
                 if *substream_id == alice_inbound
         ),
         "unexpected events after the late accept: {events:?}"
+    );
+}
+
+fn webrtc_read_write(incoming_buffer: Vec<u8>) -> ReadWrite<Duration> {
+    ReadWrite {
+        now: Duration::ZERO,
+        incoming_buffer,
+        expected_incoming_bytes: Some(0),
+        read_bytes: 0,
+        write_buffers: Vec::new(),
+        write_bytes_queued: 0,
+        write_bytes_queueable: Some(BUF),
+        wake_up_after: None,
+    }
+}
+
+/// Returns a WebRTC dialer whose Noise substream 0 is open. The dialer is the Noise responder,
+/// and waits for the first message of the remote.
+fn webrtc_dialer_in_handshake() -> MultiNode {
+    let fingerprint = [&[0x12u8, 0x20][..], &[0xaa; 32][..]].concat();
+    let mut node = make_multi_node(
+        true,
+        &NoiseKey::new(&[1; 32], &[2; 32]),
+        [7; 32],
+        fingerprint.clone(),
+        fingerprint,
+    );
+    let task = node.task.as_mut().unwrap();
+    task.add_substream(0, true);
+    assert!(matches!(
+        task.substream_read_write(&0, &mut webrtc_read_write(Vec::new())),
+        SubstreamFate::Continue
+    ));
+    node
+}
+
+/// Passes messages between the task and the coordinator until the task is gone, and returns the
+/// events of the coordinator.
+fn finish_multi_stream_shutdown(mut node: MultiNode) -> Vec<Event<()>> {
+    let mut events = Vec::new();
+    for _ in 0..100 {
+        let mut task = node.task.take().unwrap();
+        while let Some((_, message)) = node.network.pull_message_to_connection() {
+            task.inject_coordinator_message(&Duration::ZERO, message);
+        }
+        let (task_update, message) = task.pull_message_to_coordinator();
+        if let Some(message) = message {
+            node.network
+                .inject_connection_message(node.conn_id, message);
+        }
+        while let Some(event) = node.network.next_event() {
+            events.push(event);
+        }
+        node.task = task_update;
+        if node.task.is_none() {
+            return events;
+        }
+    }
+    panic!("the connection doesn't shut down: {events:?}")
+}
+
+/// A WebRTC frame carrying a Noise message of a single byte, which is not a valid first message.
+const INVALID_NOISE_FRAME: [u8; 6] = [0x05, 0x12, 0x03, 0x00, 0x01, 0x00];
+
+#[test]
+fn multi_stream_failed_noise_handshake_shuts_down() {
+    let mut node = webrtc_dialer_in_handshake();
+    let mut rw = webrtc_read_write(INVALID_NOISE_FRAME.to_vec());
+    assert!(matches!(
+        node.task
+            .as_mut()
+            .unwrap()
+            .substream_read_write(&0, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::HandshakeError(HandshakeError::NoiseHandshake(_)),
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_failed_handshake_crossing_local_shutdown() {
+    let mut node = webrtc_dialer_in_handshake();
+
+    // The coordinator starts shutting the connection down while the remote sends garbage.
+    node.network.start_shutdown(node.conn_id);
+    let mut rw = webrtc_read_write(INVALID_NOISE_FRAME.to_vec());
+    assert!(matches!(
+        node.task
+            .as_mut()
+            .unwrap()
+            .substream_read_write(&0, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(&events[..], [Event::Shutdown { .. }]),
+        "{events:?}"
     );
 }
