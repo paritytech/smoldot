@@ -1652,9 +1652,9 @@ fn webrtc_read_write(incoming_buffer: Vec<u8>) -> ReadWrite<Duration> {
     }
 }
 
-/// Returns a WebRTC dialer whose Noise substream 0 is open. The dialer is the Noise responder,
-/// and waits for the first message of the remote.
-fn webrtc_dialer_in_handshake() -> MultiNode {
+/// Returns a WebRTC dialer whose Noise substream 0 opened at `opened_at`, and which has an inbound
+/// substream 1. The dialer is the Noise responder, and waits for the first message of the remote.
+fn webrtc_dialer_in_handshake(opened_at: Duration) -> MultiNode {
     let fingerprint = [&[0x12u8, 0x20][..], &[0xaa; 32][..]].concat();
     let mut node = make_multi_node(
         true,
@@ -1664,9 +1664,23 @@ fn webrtc_dialer_in_handshake() -> MultiNode {
         fingerprint,
     );
     let task = node.task.as_mut().unwrap();
-    task.add_substream(0, true);
+
+    // The remote opens substream 1 before the Noise substream is open, when the handshake timeout
+    // hasn't started yet.
+    task.add_substream(1, false);
+    let mut rw = webrtc_read_write(Vec::new());
+    rw.now = opened_at;
     assert!(matches!(
-        task.substream_read_write(&0, &mut webrtc_read_write(Vec::new())),
+        task.substream_read_write(&1, &mut rw),
+        SubstreamFate::Continue
+    ));
+    assert_eq!(rw.wake_up_after, None);
+
+    task.add_substream(0, true);
+    let mut rw = webrtc_read_write(Vec::new());
+    rw.now = opened_at;
+    assert!(matches!(
+        task.substream_read_write(&0, &mut rw),
         SubstreamFate::Continue
     ));
     node
@@ -1702,7 +1716,7 @@ const INVALID_NOISE_FRAME: [u8; 6] = [0x05, 0x12, 0x03, 0x00, 0x01, 0x00];
 
 #[test]
 fn multi_stream_failed_noise_handshake_shuts_down() {
-    let mut node = webrtc_dialer_in_handshake();
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
     let mut rw = webrtc_read_write(INVALID_NOISE_FRAME.to_vec());
     assert!(matches!(
         node.task
@@ -1730,7 +1744,7 @@ fn multi_stream_failed_noise_handshake_shuts_down() {
 
 #[test]
 fn multi_stream_failed_handshake_crossing_local_shutdown() {
-    let mut node = webrtc_dialer_in_handshake();
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
 
     // The coordinator starts shutting the connection down while the remote sends garbage.
     node.network.start_shutdown(node.conn_id);
@@ -1752,7 +1766,7 @@ fn multi_stream_failed_handshake_crossing_local_shutdown() {
 
 #[test]
 fn multi_stream_handshake_substream_reset_shuts_down() {
-    let mut node = webrtc_dialer_in_handshake();
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
     node.task.as_mut().unwrap().reset_substream(&0);
 
     let events = finish_multi_stream_shutdown(node);
@@ -1773,7 +1787,7 @@ fn multi_stream_handshake_substream_reset_shuts_down() {
 
 #[test]
 fn multi_stream_handshake_substream_reset_frame_shuts_down() {
-    let mut node = webrtc_dialer_in_handshake();
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
     let mut rw = webrtc_read_write(vec![0x02, 0x08, 0x02]);
     assert!(matches!(
         node.task
@@ -1790,6 +1804,47 @@ fn multi_stream_handshake_substream_reset_frame_shuts_down() {
             [
                 Event::StartShutdown {
                     reason: ShutdownCause::RemoteReset,
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_handshake_times_out() {
+    // The timeout starts once the Noise substream is open, however long opening it took.
+    let mut node = webrtc_dialer_in_handshake(Duration::from_secs(60));
+    let task = node.task.as_mut().unwrap();
+
+    // The remote never sends the first Noise message: every substream asks to be woken up at the
+    // deadline.
+    for substream in [0, 1] {
+        let mut rw = webrtc_read_write(Vec::new());
+        rw.now = Duration::from_secs(70);
+        assert!(matches!(
+            task.substream_read_write(&substream, &mut rw),
+            SubstreamFate::Continue
+        ));
+        assert_eq!(rw.wake_up_after, Some(Duration::from_secs(70)));
+    }
+
+    let mut rw = webrtc_read_write(Vec::new());
+    rw.now = Duration::from_secs(70) + Duration::from_millis(1);
+    assert!(matches!(
+        task.substream_read_write(&1, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::HandshakeTimeout,
                     ..
                 },
                 Event::Shutdown { .. }

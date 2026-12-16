@@ -45,6 +45,13 @@ enum MultiStreamConnectionTaskInner<TNow, TSubId> {
         /// Noise handshake in progress. Always `Some`, except to be temporarily extracted.
         handshake: Option<noise::HandshakeInProgress>,
 
+        /// How long the handshake may take once its substream is open. The opening itself is
+        /// bounded by the API user, as it is in the hands of the platform.
+        timeout_duration: Duration,
+
+        /// When the handshake times out. `None` until the handshake substream is first processed.
+        timeout: Option<TNow>,
+
         /// Other substreams, besides [`MultiStreamConnectionTaskInner::Handshake::opened_substream`],
         /// that have been opened. For each substream, contains a boolean indicating whether the
         /// substream is outbound (`true`) or inbound (`false`).
@@ -128,7 +135,7 @@ enum ShutdownInitiator {
     Coordinator,
     /// [`MultiStreamConnectionTask::reset`] has been called.
     Api,
-    /// The handshake has failed.
+    /// The handshake has failed or timed out.
     Remote,
 }
 
@@ -139,9 +146,11 @@ where
 {
     // Note that the parameters of this function are a bit rough and undocumented, as this is
     // a function only called from the parent module.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         randomness_seed: [u8; 32],
         when_connection_start: TNow,
+        handshake_timeout: Duration,
         handshake: noise::HandshakeInProgress,
         max_inbound_substreams: usize,
         substreams_capacity: usize,
@@ -150,8 +159,9 @@ where
     ) -> Self {
         MultiStreamConnectionTask {
             connection: MultiStreamConnectionTaskInner::Handshake {
-                // TODO: the handshake doesn't have a timeout
                 handshake: Some(handshake),
+                timeout_duration: handshake_timeout,
+                timeout: None,
                 opened_substream: None,
                 extra_open_substreams: hashbrown::HashMap::with_capacity_and_hasher(
                     0,
@@ -992,15 +1002,42 @@ where
                 && read_write.write_bytes_queueable.is_some()
         );
 
+        // As in single-stream connections, the timeout is checked before reading incoming data.
+        if let MultiStreamConnectionTaskInner::Handshake {
+            opened_substream,
+            timeout_duration,
+            timeout,
+            ..
+        } = &mut self.connection
+        {
+            if timeout.is_none()
+                && opened_substream
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == substream_id)
+            {
+                *timeout = Some(read_write.now.clone() + *timeout_duration);
+            }
+            if let Some(timeout) = timeout.clone() {
+                if timeout < read_write.now {
+                    self.connection = MultiStreamConnectionTaskInner::ShutdownWaitingAck {
+                        initiator: ShutdownInitiator::Remote,
+                        start_shutdown_message_to_send: Some(Some(ShutdownCause::HandshakeTimeout)),
+                        shutdown_finish_message_sent: false,
+                    };
+                    return SubstreamFate::Reset;
+                }
+                read_write.wake_up_after(&timeout);
+            }
+        }
+
         match &mut self.connection {
             MultiStreamConnectionTaskInner::Handshake {
                 handshake,
                 opened_substream: Some((opened_handshake_substream, handshake_webrtc_framing)),
                 established,
                 extra_open_substreams,
+                ..
             } if opened_handshake_substream == substream_id => {
-                // TODO: check the handshake timeout
-
                 // Progress the Noise handshake.
                 let handshake_outcome = {
                     // The Noise data is not directly the data of the substream. Instead,
