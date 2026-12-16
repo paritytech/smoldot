@@ -790,21 +790,23 @@ where
         }
     }
 
-    /// Returns the number of substreams whose closing is still tracked.
+    /// Returns the number of substreams whose closing must still be acknowledged by the
+    /// coordinator, and the number of inbound notifications substreams that the coordinator has
+    /// closed and that haven't finished closing.
     #[cfg(test)]
-    pub fn unacknowledged_closes(&self) -> usize {
+    pub fn tracked_closes(&self) -> (usize, usize) {
         match &self.connection {
             MultiStreamConnectionTaskInner::Established {
                 notifications_in_close_acknowledgments,
                 notifications_in_close_requested,
                 bitswap_in_close_acknowledgments,
                 ..
-            } => {
+            } => (
                 notifications_in_close_acknowledgments.len()
-                    + notifications_in_close_requested.len()
-                    + bitswap_in_close_acknowledgments.len()
-            }
-            _ => 0,
+                    + bitswap_in_close_acknowledgments.len(),
+                notifications_in_close_requested.len(),
+            ),
+            _ => (0, 0),
         }
     }
 

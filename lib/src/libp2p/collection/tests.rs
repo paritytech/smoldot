@@ -1805,8 +1805,8 @@ fn multi_stream_in_notifications_cancelled_before_answer_is_acknowledged() {
     );
 
     assert_eq!(
-        harness.alice.task.as_ref().unwrap().unacknowledged_closes(),
-        0
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
     );
 }
 
@@ -1826,6 +1826,10 @@ fn multi_stream_in_notifications_closed_by_api_then_remote_is_forgotten() {
             && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
         "{events:?}"
     );
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 1)
+    );
     harness.bob.network.close_out_notifications(bob_sub);
     let events = harness.pump(true, true);
     assert!(
@@ -1837,8 +1841,8 @@ fn multi_stream_in_notifications_closed_by_api_then_remote_is_forgotten() {
     );
 
     assert_eq!(
-        harness.alice.task.as_ref().unwrap().unacknowledged_closes(),
-        0
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
     );
 }
 
@@ -1897,6 +1901,10 @@ fn in_notifications_closed_by_api_then_remote_is_forgotten() {
             && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
         "{events:?}"
     );
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 1)
+    );
     harness.bob.network.close_out_notifications(bob_sub);
     let events = harness.pump(true, true);
     assert!(
@@ -1908,7 +1916,7 @@ fn in_notifications_closed_by_api_then_remote_is_forgotten() {
     );
 
     assert_eq!(
-        harness.alice.task.as_ref().unwrap().unacknowledged_closes(),
-        0
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
     );
 }
