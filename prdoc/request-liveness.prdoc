@@ -1,0 +1,14 @@
+changes:
+  - section: fixed
+    description: |
+      A request whose response is still arriving no longer fails with a timeout
+      on a slow or lossy link. The timeout now applies to the response making no
+      progress, and a response that keeps arriving is given at most four times
+      the request timeout.
+  - section: fixed
+    description: |
+      A request on a WebRTC connection no longer stays pending forever when the
+      peer resets the ping substream every time it is opened. Substreams for
+      requests and notifications are now opened before the ping substream.
+fixes: []
+related: []
