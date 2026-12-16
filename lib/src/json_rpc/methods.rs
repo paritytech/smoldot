@@ -475,6 +475,11 @@ define_methods! {
     /// batch with `remaining: 0`. Statements that peers already hold arrive later as live
     /// notifications without `remaining`, if a peer re-sends them. A delivered statement passed
     /// the expiry and proof checks of `statement_submit`. Signatures are not verified.
+    ///
+    /// A client that reads its notifications too slowly misses statements. Every subscription
+    /// then ends with a notification that carries `error` in place of `result`. Once the client
+    /// subscribes again, the peers on version 2 or 3 of the statement protocol send the matching
+    /// statements again. A peer on version 1 reads no filter and sends nothing again.
     statement_subscribeStatement(filter: TopicFilter) -> Cow<'a, str>,
     /// Unsubscribe from statement notifications.
     statement_unsubscribeStatement(subscription: String) -> bool,

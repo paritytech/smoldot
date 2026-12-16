@@ -23,7 +23,7 @@ jobs:
       ZOMBIENET_SDK_LARGE_RUNNER: ${{ steps.vars.outputs.ZOMBIENET_SDK_LARGE_RUNNER }}
       POLKADOT_SDK_MASTER_SHA: ${{ steps.vars.outputs.POLKADOT_SDK_MASTER_SHA }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Source zombienet-env
         id: vars
@@ -130,9 +130,9 @@ jobs:
             runner-type: "default"
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v6.1.0
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: '22'
 
@@ -141,7 +141,7 @@ jobs:
         run: rustup target add wasm32-unknown-unknown
 
       - name: Cache cargo registry + e2e-tests target
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -150,13 +150,13 @@ jobs:
           key: e2e-cargo-${{ hashFiles('e2e-tests/Cargo.lock', 'lib/Cargo.toml') }}
 
       - name: Cache smoldot JS node_modules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: wasm-node/javascript/node_modules
           key: smoldot-js-nm-${{ hashFiles('wasm-node/javascript/package-lock.json') }}
 
       - name: Cache e2e-tests JS node_modules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: e2e-tests/node_modules
           key: e2e-nm-${{ hashFiles('e2e-tests/package-lock.json') }}
@@ -165,7 +165,7 @@ jobs:
       # headless Chromium over WebRTC), so Playwright + Chromium are needed
       # unconditionally.
       - name: Cache Playwright browsers
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ hashFiles('e2e-tests/package-lock.json') }}
@@ -191,7 +191,7 @@ jobs:
       # registry directly, and only the binaries are extracted.
       - name: Cache polkadot binaries
         id: bins-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: bin
           key: polkadot-bins-master-${{ needs.env.outputs.POLKADOT_SDK_MASTER_SHA }}

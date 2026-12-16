@@ -295,9 +295,7 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
             bitswap_connected_peers: 0,
             bitswap_event_senders: either::Left(Vec::new()),
             pending_new_bitswap_subscriptions: Vec::new(),
-            statement_event_pending_send: None,
-            statement_event_senders: either::Left(Vec::new()),
-            pending_new_statement_subscriptions: Vec::new(),
+            statement_event_senders: Vec::new(),
             important_nodes: HashMap::with_capacity_and_hasher(16, Default::default()),
             main_messages_rx: Box::pin(main_messages_rx),
             messages_rx: stream::SelectAll::new(),
@@ -501,12 +499,16 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     ///
     /// Note that this function is `async`, but it should return very quickly.
     ///
-    /// The `Receiver` **must** be polled continuously. When the channel is full, the networking
-    /// connections will be back-pressured until the channel isn't full anymore.
+    /// The `Receiver` **must** be polled continuously. A statement notification that arrives
+    /// when the channel is full closes the channel: the `Receiver` yields the notifications that
+    /// it holds, then `None`.
     ///
-    /// The `Receiver` never yields `None` unless the [`NetworkService`] crashes or is destroyed.
-    /// If `None` is yielded and the [`NetworkService`] is still alive, you should call
-    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`.
+    /// When `None` is yielded and the [`NetworkService`] is still alive, call
+    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`. The
+    /// statements that arrived in between are missed. The peers send every statement that
+    /// matches the topic affinity again after a call to
+    /// [`NetworkServiceChain::update_topic_affinity`] with `replay`. A peer on the first version
+    /// of the statement protocol reads no topic affinity and sends nothing again.
     pub async fn subscribe_statements(&self) -> async_channel::Receiver<StatementEvent> {
         let (tx, rx) = async_channel::bounded(128);
 
@@ -865,11 +867,21 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     ///
     /// The topics stay in the node: the peers close to them are picked among the known peers,
     /// and only the filter goes on the wire.
-    pub async fn update_topic_affinity(&self, subscriber: usize, affinity: TopicAffinity) {
+    ///
+    /// A peer answers a changed filter with the statements that the previous filter did not
+    /// match. With `replay`, the filter goes out twice, and a peer answers a repeated filter
+    /// with every statement that the filter matches.
+    pub async fn update_topic_affinity(
+        &self,
+        subscriber: usize,
+        affinity: TopicAffinity,
+        replay: bool,
+    ) {
         self.messages_tx
             .send(ToBackgroundChain::UpdateTopicAffinity {
                 subscriber,
                 affinity,
+                replay,
             })
             .await
             .unwrap();
@@ -1209,6 +1221,7 @@ enum ToBackgroundChain {
     UpdateTopicAffinity {
         subscriber: usize,
         affinity: TopicAffinity,
+        replay: bool,
     },
     Discover {
         list: vec::IntoIter<(PeerId, vec::IntoIter<Multiaddr>)>,
@@ -1340,23 +1353,8 @@ struct BackgroundTask<TPlat: PlatformRef> {
     /// these senders.
     pending_new_bitswap_subscriptions: Vec<async_channel::Sender<BitswapEvent>>,
 
-    /// Statement event about to be sent on the senders of
-    /// [`BackgroundTask::statement_event_senders`].
-    statement_event_pending_send: Option<(ChainId, StatementEvent)>,
-
-    /// Sending statement events through the public API.
-    ///
-    /// Contains either senders, or a `Future` that is currently sending an event and will yield
-    /// the senders back once it is finished.
-    statement_event_senders: either::Either<
-        Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
-        Pin<Box<dyn Future<Output = Vec<(ChainId, async_channel::Sender<StatementEvent>)>> + Send>>,
-    >,
-
-    /// Whenever [`NetworkServiceChain::subscribe_statements`] is called, the new sender is added to
-    /// this list. Once [`BackgroundTask::statement_event_senders`] is ready, we properly initialize
-    /// these senders.
-    pending_new_statement_subscriptions: Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
+    /// Sending statement events through the public API. See [`dispatch_statement_event`].
+    statement_event_senders: Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
 
     main_messages_rx: Pin<Box<async_channel::Receiver<ToBackground<TPlat>>>>,
 
@@ -1545,7 +1543,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
             },
             EventSendersReady,
             BitswapEventSendersReady,
-            StatementEventSendersReady,
             StartDiscovery(ChainId),
             ReopenSecondaries {
                 chain_id: ChainId,
@@ -1582,10 +1579,8 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
             let service_event = async {
                 if let Some(event) = (task.events_pending_send.is_empty()
                     && task.bitswap_event_pending_send.is_none()
-                    && task.statement_event_pending_send.is_none()
                     && task.pending_new_subscriptions.is_empty()
-                    && task.pending_new_bitswap_subscriptions.is_empty()
-                    && task.pending_new_statement_subscriptions.is_empty())
+                    && task.pending_new_bitswap_subscriptions.is_empty())
                 .then(|| task.network.next_event())
                 .flatten()
                 {
@@ -1753,21 +1748,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     future::pending().await
                 }
             };
-            let finished_sending_statement_event = async {
-                if let either::Right(statement_event_sending_future) =
-                    &mut task.statement_event_senders
-                {
-                    let statement_event_senders = statement_event_sending_future.await;
-                    task.statement_event_senders = either::Left(statement_event_senders);
-                    WakeUpReason::StatementEventSendersReady
-                } else if task.statement_event_pending_send.is_some()
-                    || !task.pending_new_statement_subscriptions.is_empty()
-                {
-                    WakeUpReason::StatementEventSendersReady
-                } else {
-                    future::pending().await
-                }
-            };
             let start_discovery = async {
                 let Some(mut next_discovery) = task.chains_by_next_discovery.first_entry() else {
                     future::pending().await
@@ -1804,7 +1784,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 .or(next_recent_connection_restore)
                 .or(finished_sending_event)
                 .or(finished_sending_bitswap_event)
-                .or(finished_sending_statement_event)
                 .or(start_discovery)
                 .or(reopen_secondaries)
                 .or(peer_steering)
@@ -1950,36 +1929,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     bitswap_event_senders.append(&mut task.pending_new_bitswap_subscriptions);
                 }
             }
-            WakeUpReason::StatementEventSendersReady => {
-                // We made sure that the senders were ready before generating an event.
-                let either::Left(statement_event_senders) = &mut task.statement_event_senders
-                else {
-                    unreachable!()
-                };
-
-                if let Some((event_to_dispatch_chain_id, event_to_dispatch)) =
-                    task.statement_event_pending_send.take()
-                {
-                    let mut statement_event_senders = mem::take(statement_event_senders);
-                    task.statement_event_senders = either::Right(Box::pin(async move {
-                        // Elements in `statement_event_senders` are removed one by one and
-                        // inserted back if the channel is still open.
-                        for index in (0..statement_event_senders.len()).rev() {
-                            let (event_sender_chain_id, event_sender) =
-                                statement_event_senders.swap_remove(index);
-                            if event_sender_chain_id == event_to_dispatch_chain_id {
-                                if event_sender.send(event_to_dispatch.clone()).await.is_err() {
-                                    continue;
-                                }
-                            }
-                            statement_event_senders.push((event_sender_chain_id, event_sender));
-                        }
-                        statement_event_senders
-                    }));
-                } else if !task.pending_new_statement_subscriptions.is_empty() {
-                    statement_event_senders.append(&mut task.pending_new_statement_subscriptions);
-                }
-            }
             WakeUpReason::MessageFromConnection {
                 connection_id,
                 message,
@@ -2056,8 +2005,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 chain_id,
                 ToBackgroundChain::SubscribeStatements { sender },
             ) => {
-                task.pending_new_statement_subscriptions
-                    .push((chain_id, sender));
+                task.statement_event_senders.push((chain_id, sender));
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -2623,6 +2571,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 ToBackgroundChain::UpdateTopicAffinity {
                     subscriber,
                     affinity,
+                    replay,
                 },
             ) => {
                 let Some(peering) = &mut task.network[chain_id].statement_peering else {
@@ -2647,10 +2596,15 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
                     let mut to_remove = Vec::new();
                     for peer_id in peers.iter() {
+                        let mut result =
+                            task.network.send_topic_affinity(peer_id, chain_id, &filter);
+                        if replay && result.is_ok() {
+                            result = task.network.send_topic_affinity(peer_id, chain_id, &filter);
+                        }
                         if let Err(
                             SendTopicAffinityError::NoConnection
                             | SendTopicAffinityError::ProtocolV1,
-                        ) = task.network.send_topic_affinity(peer_id, chain_id, &filter)
+                        ) = result
                         {
                             to_remove.push(peer_id.clone());
                         }
@@ -3982,8 +3936,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 peer_id,
                 statements,
             }) => {
-                debug_assert!(task.statement_event_pending_send.is_none());
-
                 if statements.is_empty() {
                     continue;
                 }
@@ -3993,13 +3945,24 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     .statements_received
                     .add(u64::try_from(statements.len()).unwrap_or(u64::MAX));
 
-                task.statement_event_pending_send = Some((
+                let num_full_subscribers = dispatch_statement_event(
+                    &mut task.statement_event_senders,
                     chain_id,
                     StatementEvent::StatementsNotification {
                         peer_id,
                         statements,
                     },
-                ));
+                );
+                if num_full_subscribers != 0 {
+                    log!(
+                        &task.platform,
+                        Debug,
+                        "network",
+                        "statement-subscribers-closed",
+                        chain = &task.network[chain_id].log_name,
+                        num_full_subscribers,
+                    );
+                }
             }
             WakeUpReason::NetworkEvent(service::Event::StatementProtocolConnected {
                 peer_id,
@@ -4169,10 +4132,16 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     }
                     peering.topology.evict(&now);
 
-                    let cover = peering.topology.peers_for_topics(&peering.topics);
+                    let has_topics = !peering.topics.is_empty();
+                    let cover = peering.topology.peers_for_topics(
+                        &peering.topics,
+                        |peer| peering.steering.is_banned(peer, &now),
+                        |peer| peering.steering.is_covering(peer),
+                    );
                     peering.steering.update_peers_needing_connections(
                         cover,
                         peering.topology.statement_peers(),
+                        has_topics,
                         &now,
                     );
                     let release = peering.steering.peers_to_release();
@@ -4189,7 +4158,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                             (peer_id, addresses)
                         })
                         .collect::<Vec<_>>();
-                    let has_topics = !peering.topics.is_empty();
 
                     let mut closed = Vec::new();
                     for peer_id in release {
@@ -4646,6 +4614,34 @@ fn pop_p2p_if_matches(
     }
 }
 
+/// Sends a statement event to the subscribers of the chain, and returns the number of
+/// subscribers whose channel is full.
+///
+/// A subscriber with a full or closed channel is removed. Waiting for a full channel would
+/// stall the events of every other protocol, and its closing tells the subscriber that it
+/// missed statements, see [`NetworkServiceChain::subscribe_statements`].
+fn dispatch_statement_event(
+    senders: &mut Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
+    chain_id: ChainId,
+    event: StatementEvent,
+) -> usize {
+    let mut num_full_subscribers = 0;
+    senders.retain(|(sender_chain_id, sender)| {
+        if *sender_chain_id != chain_id {
+            return true;
+        }
+        match sender.try_send(event.clone()) {
+            Ok(()) => true,
+            Err(async_channel::TrySendError::Full(_)) => {
+                num_full_subscribers += 1;
+                false
+            }
+            Err(async_channel::TrySendError::Closed(_)) => false,
+        }
+    });
+    num_full_subscribers
+}
+
 /// Closes the block announces link with the given peer, if it is open, and reports the
 /// disconnection to the subscribers.
 fn close_block_announces_link<TPlat: PlatformRef>(
@@ -4771,9 +4767,9 @@ fn pick_bootnode_to_rotate<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Role, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
-        dispatch_find_node_requests, is_near_peers_best, pick_bootnode_to_rotate,
-        pop_p2p_if_matches, service,
+        Role, StatementEvent, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
+        dispatch_find_node_requests, dispatch_statement_event, is_near_peers_best,
+        pick_bootnode_to_rotate, pop_p2p_if_matches, service,
     };
     use core::time::Duration;
     use rand_chacha::rand_core::SeedableRng as _;
@@ -4944,6 +4940,60 @@ mod tests {
             })
             .unwrap();
         (network, chain_id)
+    }
+
+    #[test]
+    fn statement_event_removes_full_and_closed_subscribers() {
+        let (mut network, chain_id) = empty_network();
+        let other_chain_id = network
+            .add_chain(service::ChainConfig {
+                user_data: (),
+                genesis_hash: [1; 32],
+                fork_id: None,
+                block_number_bytes: 4,
+                grandpa_protocol_config: None,
+                allow_inbound_block_requests: false,
+                best_hash: [1; 32],
+                best_number: 0,
+                role: Role::Light,
+                enable_statement_protocol: false,
+            })
+            .unwrap();
+        let event = StatementEvent::StatementsNotification {
+            peer_id: peer(PEER_A),
+            statements: Vec::new(),
+        };
+
+        let (full_tx, full_rx) = async_channel::bounded(1);
+        let (free_tx, free_rx) = async_channel::bounded(1);
+        let (closed_tx, closed_rx) = async_channel::bounded(1);
+        drop(closed_rx);
+        let (other_chain_tx, other_chain_rx) = async_channel::bounded(1);
+        let mut senders = vec![
+            (chain_id, full_tx),
+            (chain_id, closed_tx),
+            (chain_id, free_tx),
+            (other_chain_id, other_chain_tx),
+        ];
+
+        assert_eq!(
+            dispatch_statement_event(&mut senders, chain_id, event.clone()),
+            0
+        );
+        assert_eq!(senders.len(), 3);
+        free_rx.try_recv().unwrap();
+
+        // The first subscriber never read its event. It keeps that event and loses its channel,
+        // and only the second subscriber gets the next event.
+        assert_eq!(dispatch_statement_event(&mut senders, chain_id, event), 1);
+        assert_eq!(senders.len(), 2);
+        full_rx.try_recv().unwrap();
+        assert!(matches!(
+            full_rx.try_recv(),
+            Err(async_channel::TryRecvError::Closed)
+        ));
+        assert_eq!(free_rx.len(), 1);
+        assert!(other_chain_rx.is_empty());
     }
 
     // With no connections every candidate returns `NoConnection`, so all are skipped and no

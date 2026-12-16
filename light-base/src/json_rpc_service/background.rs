@@ -270,6 +270,9 @@ struct Background<TPlat: PlatformRef> {
     statement_affinity_stale: bool,
     next_statement_affinity_update: Option<Pin<Box<TPlat::Delay>>>,
     last_statement_affinity_update: Option<TPlat::Instant>,
+    /// `true` when the subscriptions ended because they missed statements. The next topic
+    /// affinity update that carries a subscription asks the peers for a replay.
+    statement_replay_needed: bool,
 
     /// Receiver for statement notifications from peers.
     statement_events_rx: Option<async_channel::Receiver<network_service::StatementEvent>>,
@@ -778,6 +781,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
         statement_affinity_stale: false,
         next_statement_affinity_update: None,
         last_statement_affinity_update: None,
+        statement_replay_needed: false,
         statement_events_rx: None,
         platform: config.platform,
     };
@@ -823,6 +827,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
             NotifyNewHeadsRuntimeSubscriptions(Option<[u8; 32]>),
             NetworkStatementsReceived(Vec<([u8; 32], codec::Statement)>),
             MustSubscribeStatementEvents,
+            StatementEventsClosed,
             StatementAffinityUpdate,
         }
 
@@ -938,7 +943,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
                     }) => WakeUpReason::NetworkStatementsReceived(statements),
                     Err(_) => {
                         me.statement_events_rx = None;
-                        WakeUpReason::MustSubscribeStatementEvents
+                        WakeUpReason::StatementEventsClosed
                     }
                 }
             })
@@ -955,6 +960,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
                         .update_topic_affinity(
                             me.statement_affinity_subscriber,
                             network_service::TopicAffinity::Topics(Vec::new()),
+                            false,
                         )
                         .await;
                 }
@@ -982,10 +988,15 @@ pub(super) async fn run<TPlat: PlatformRef>(
                 me.statement_affinity_stale = false;
                 me.last_statement_affinity_update = Some(me.platform.now());
 
+                let replay = me.statement_replay_needed && !me.statement_subscriptions.is_empty();
+                if replay {
+                    me.statement_replay_needed = false;
+                }
                 me.network_service
                     .update_topic_affinity(
                         me.statement_affinity_subscriber,
                         me.statement_subscriptions.topic_affinity(),
+                        replay,
                     )
                     .await;
             }
@@ -993,6 +1004,27 @@ pub(super) async fn run<TPlat: PlatformRef>(
             WakeUpReason::MustSubscribeStatementEvents => {
                 debug_assert!(me.statement_events_rx.is_none());
                 me.statement_events_rx = Some(me.network_service.subscribe_statements().await);
+            }
+
+            WakeUpReason::StatementEventsClosed => {
+                // The subscriptions missed statements, and the peers send them again only
+                // on a replay request. Ending the subscriptions leaves that request to the
+                // client, which subscribes again at the pace at which it reads.
+                let ended = me.statement_subscriptions.clear();
+                for subscription in &ended {
+                    let _ = me
+                        .responses_tx
+                        .send(super::statement::subscription_closed_notification(
+                            subscription,
+                        ))
+                        .await;
+                }
+                // A service without subscriptions advertises no topic, and an update would
+                // only make the peers send their statements again.
+                if !ended.is_empty() {
+                    me.statement_replay_needed = true;
+                    me.schedule_statement_affinity_update();
+                }
             }
 
             WakeUpReason::NetworkStatementsReceived(mut statements) => {

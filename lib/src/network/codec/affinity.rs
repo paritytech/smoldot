@@ -122,7 +122,9 @@ impl EncodedBloomFilter {
         let (rest, bits_len) =
             crate::util::nom_scale_compact_usize::<nom::error::Error<&[u8]>>(rest)
                 .map_err(|_| DecodeAffinityFilterError)?;
-        if rest.len() != bits_len * 8 {
+        if bits_len > MAX_BLOOM_BITS / u64::BITS as usize
+            || bits_len.checked_mul(8) != Some(rest.len())
+        {
             return Err(DecodeAffinityFilterError);
         }
         let mut bits = Vec::with_capacity(bits_len);
@@ -246,6 +248,16 @@ mod tests {
             (1..=MAX_NUM_HASHES).contains(&num_hashes),
             "num_hashes {num_hashes} out of allowed range 1..={MAX_NUM_HASHES}"
         );
+    }
+
+    #[test]
+    fn decode_rejects_overflowing_bits_len() {
+        let mut bytes = vec![0; 20];
+        bytes.extend_from_slice(
+            crate::util::encode_scale_compact_usize(usize::MAX / 8 + 2).as_ref(),
+        );
+        bytes.extend_from_slice(&[0; 8]);
+        assert!(AffinityFilter::decode(&bytes).is_err());
     }
 
     #[test]

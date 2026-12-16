@@ -3182,3 +3182,33 @@ fn inject_compact_value_v1_hashes_33_bytes() {
         _ => panic!("expected Hashed for V1 / 33 bytes"),
     }
 }
+
+#[test]
+fn shared_subtries_expansion_is_bounded() {
+    let mut nodes = Vec::new();
+    let mut node = vec![0x40, 128];
+    node.extend_from_slice(&[0xaa; 32]);
+    for _ in 0..8 {
+        let hash = blake2_rfc::blake2b::blake2b(32, &[], &node);
+        nodes.push(node);
+        node = vec![0x80, 0xff, 0xff];
+        for _ in 0..16 {
+            node.push(128);
+            node.extend_from_slice(hash.as_bytes());
+        }
+    }
+    nodes.push(node);
+
+    let mut proof = crate::util::encode_scale_compact_usize(nodes.len())
+        .as_ref()
+        .to_vec();
+    for node in &nodes {
+        proof.extend_from_slice(crate::util::encode_scale_compact_usize(node.len()).as_ref());
+        proof.extend_from_slice(node);
+    }
+
+    assert!(matches!(
+        super::decode_and_verify_proof(super::Config { proof }),
+        Err(super::Error::TooManyEntries)
+    ));
+}
