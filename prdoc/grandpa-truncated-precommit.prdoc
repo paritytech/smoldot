@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      Fix a crash of the light client when a peer sends a GrandPa catch-up
+      message whose last precommit is cut short. The message is now rejected.
+fixes: []
+related: []
