@@ -2880,6 +2880,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 }
 
                 task.metrics.connections_handshakes_finished.inc();
+                task.peering_strategy.clear_failed_dials(&peer_id);
                 task.bitswap_peering_strategy
                     .increase_peer_connections(&peer_id);
             }
@@ -2924,13 +2925,10 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 // another existing connection or connection attempt with that same peer. However,
                 // it is not possible to be sure that we will reach 0 connections or connection
                 // attempts, and thus we ban the peer every time.
-                // Pre-handshake failures get a shorter ban: many parallel dials time out
-                // before any handshake completes, and a long slot-hold there dominates
-                // peer-discovery latency on restarts.
                 let ban_duration = if handshake_finished {
                     Duration::from_secs(5)
                 } else {
-                    Duration::from_secs(2)
+                    failed_dial_ban(task.peering_strategy.record_failed_dial(&peer_id))
                 };
                 task.network.gossip_remove_desired_all(
                     &peer_id,
@@ -4594,6 +4592,19 @@ where
     started
 }
 
+/// Ban after the given number of connection attempts in a row to a peer ended before their
+/// handshake finished.
+///
+/// The first is short: many parallel dials time out before any handshake completes, and a long
+/// slot-hold there dominates peer-discovery latency on restarts. Each following one doubles it,
+/// up to 5 minutes, so that peers that are unreachable or that reject the handshake aren't
+/// redialed every few seconds forever.
+fn failed_dial_ban(failures: u32) -> Duration {
+    Duration::from_secs(2)
+        .saturating_mul(1 << failures.saturating_sub(1).min(8))
+        .min(Duration::from_secs(300))
+}
+
 /// Pops a trailing `/p2p/<peer_id>` from `addr` if it matches `expected_peer`. Returns `false`
 /// (caller must discard the address) on mismatch.
 fn pop_p2p_if_matches(
@@ -4767,9 +4778,9 @@ fn pick_bootnode_to_rotate<'a>(
 #[cfg(test)]
 mod tests {
     use super::{
-        Role, StatementEvent, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
-        dispatch_find_node_requests, dispatch_statement_event, is_near_peers_best,
-        pick_bootnode_to_rotate, pop_p2p_if_matches, service,
+        Role, StatementEvent, TopicAffinity, TopicAffinityConfig, basic_peering_strategy,
+        combined_topic_affinity, dispatch_find_node_requests, dispatch_statement_event,
+        failed_dial_ban, is_near_peers_best, pick_bootnode_to_rotate, pop_p2p_if_matches, service,
     };
     use core::time::Duration;
     use rand_chacha::rand_core::SeedableRng as _;
@@ -4940,6 +4951,44 @@ mod tests {
             })
             .unwrap();
         (network, chain_id)
+    }
+
+    // A peer whose dials keep failing is retried less and less often: 4 such peers, each dial
+    // failing after 1 second and retried as soon as the ban expires, fail about 32 times in the
+    // first 5 minutes rather than 400.
+    #[test]
+    fn failing_peer_is_retried_less_and_less_often() {
+        let (_, chain_id) = empty_network();
+        let mut peering_strategy = basic_peering_strategy::BasicPeeringStrategy::<_, Duration>::new(
+            basic_peering_strategy::Config {
+                randomness_seed: [0; 32],
+                peers_capacity: 0,
+                chains_capacity: 0,
+            },
+        );
+        let unreachable = peer(PEER_A);
+        peering_strategy.insert_chain_peer(chain_id, unreachable.clone(), 30);
+
+        let mut now = Duration::ZERO;
+        let mut failures_in_5_minutes = 0;
+        while now < Duration::from_secs(300) {
+            failures_in_5_minutes += 4;
+            now += Duration::from_secs(1)
+                + failed_dial_ban(peering_strategy.record_failed_dial(&unreachable));
+        }
+        assert!(failures_in_5_minutes <= 40, "{failures_in_5_minutes}");
+
+        assert_eq!(
+            failed_dial_ban(peering_strategy.record_failed_dial(&unreachable)),
+            Duration::from_secs(300)
+        );
+
+        // A finished handshake starts over.
+        peering_strategy.clear_failed_dials(&unreachable);
+        assert_eq!(
+            failed_dial_ban(peering_strategy.record_failed_dial(&unreachable)),
+            Duration::from_secs(2)
+        );
     }
 
     #[test]
