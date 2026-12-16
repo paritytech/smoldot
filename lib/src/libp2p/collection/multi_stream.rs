@@ -1027,6 +1027,11 @@ where
                     return SubstreamFate::Reset;
                 }
                 read_write.wake_up_after(&timeout);
+            } else {
+                // The handshake substream isn't open yet. Other substreams aren't processed
+                // until the handshake has finished, and nothing else would process the data that
+                // they have already received once it has.
+                read_write.wake_up_after(&(read_write.now.clone() + *timeout_duration));
             }
         }
 

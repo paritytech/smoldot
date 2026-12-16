@@ -1674,7 +1674,6 @@ fn webrtc_dialer_in_handshake(opened_at: Duration) -> MultiNode {
         task.substream_read_write(&1, &mut rw),
         SubstreamFate::Continue
     ));
-    assert_eq!(rw.wake_up_after, None);
 
     task.add_substream(0, true);
     let mut rw = webrtc_read_write(Vec::new());
@@ -1852,4 +1851,29 @@ fn multi_stream_handshake_times_out() {
         ),
         "{events:?}"
     );
+}
+
+#[test]
+fn multi_stream_substream_opened_before_noise_substream_is_woken_up() {
+    let fingerprint = [&[0x12u8, 0x20][..], &[0xaa; 32][..]].concat();
+    let mut node = make_multi_node(
+        true,
+        &NoiseKey::new(&[1; 32], &[2; 32]),
+        [7; 32],
+        fingerprint.clone(),
+        fingerprint,
+    );
+
+    // Substreams aren't processed during the handshake. Nothing would process the data that one
+    // opened before the Noise substream has received once the handshake has finished, unless it
+    // is woken up.
+    let task = node.task.as_mut().unwrap();
+    task.add_substream(1, false);
+    let mut rw = webrtc_read_write(b"\x16\x12\x14\x13/multistream/1.0.0\n".to_vec());
+    assert!(matches!(
+        task.substream_read_write(&1, &mut rw),
+        SubstreamFate::Continue
+    ));
+    assert_eq!(rw.read_bytes, 0);
+    assert_eq!(rw.wake_up_after, Some(Duration::from_secs(10)));
 }
