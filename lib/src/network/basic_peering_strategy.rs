@@ -74,6 +74,10 @@ pub struct BasicPeeringStrategy<TChainId, TInstant> {
     /// each address. The addresses are not intended to be in a particular order.
     addresses: BTreeMap<(usize, Vec<u8>), u32>,
 
+    /// Number of connection attempts in a row, indexed by `peer_id_index`, that ended before
+    /// their handshake finished.
+    failed_dials: BTreeMap<usize, u32>,
+
     /// List of all chains throughout the collection.
     ///
     /// > **Note**: In principle this field is completely unnecessary. In practice, however, we
@@ -148,6 +152,7 @@ where
                 }),
             ),
             addresses: BTreeMap::new(),
+            failed_dials: BTreeMap::new(),
             chains: slab::Slab::with_capacity(config.chains_capacity),
             chains_indices: hashbrown::HashMap::with_capacity_and_hasher(
                 config.chains_capacity,
@@ -713,6 +718,25 @@ where
         None
     }
 
+    /// Records that a connection attempt to the peer ended before its handshake finished, and
+    /// returns how many attempts in a row did, this one included. Returns 0 if the peer is
+    /// unknown.
+    pub fn record_failed_dial(&mut self, peer_id: &PeerId) -> u32 {
+        let Some(&peer_id_index) = self.peer_ids_indices.get(peer_id) else {
+            return 0;
+        };
+        let failures = self.failed_dials.entry(peer_id_index).or_insert(0);
+        *failures = failures.saturating_add(1);
+        *failures
+    }
+
+    /// Forgets the failed connection attempts of the peer, after one of its handshakes finished.
+    pub fn clear_failed_dials(&mut self, peer_id: &PeerId) {
+        if let Some(peer_id_index) = self.peer_ids_indices.get(peer_id) {
+            self.failed_dials.remove(peer_id_index);
+        }
+    }
+
     /// Removes one connection from the given address.
     ///
     /// Returns an error if the address isn't known to the data structure, or if there was no
@@ -847,6 +871,7 @@ where
         let peer_id = self.peer_ids.remove(peer_id_index);
         let _was_in = self.peer_ids_indices.remove(&peer_id);
         debug_assert_eq!(_was_in, Some(peer_id_index));
+        self.failed_dials.remove(&peer_id_index);
         for address in self
             .addresses
             .range((peer_id_index, Vec::new())..(peer_id_index + 1, Vec::new()))
@@ -1078,6 +1103,33 @@ mod tests {
         assert!(PeerChainState::Assignable < PeerChainState::Banned { expires: 0 });
         assert!(PeerChainState::Banned { expires: 5 } < PeerChainState::Banned { expires: 7 });
         assert!(PeerChainState::Banned { expires: u32::MAX } < PeerChainState::Slot);
+    }
+
+    #[test]
+    fn failed_dials_count_until_cleared_or_forgotten() {
+        let mut bps = BasicPeeringStrategy::<u32, Duration>::new(Config {
+            randomness_seed: [0; 32],
+            peers_capacity: 0,
+            chains_capacity: 0,
+        });
+
+        let peer_id = PeerId::from_public_key(&PublicKey::Ed25519([1; 32]));
+        assert_eq!(bps.record_failed_dial(&peer_id), 0);
+
+        bps.insert_chain_peer(0, peer_id.clone(), usize::MAX);
+        assert_eq!(bps.record_failed_dial(&peer_id), 1);
+        assert_eq!(bps.record_failed_dial(&peer_id), 2);
+        bps.clear_failed_dials(&peer_id);
+        assert_eq!(bps.record_failed_dial(&peer_id), 1);
+
+        // A peer that is forgotten and then learned again, possibly under the same index,
+        // starts over.
+        bps.unassign_slot_and_remove_chain_peer(&0, &peer_id);
+        let other = PeerId::from_public_key(&PublicKey::Ed25519([2; 32]));
+        bps.insert_chain_peer(0, other.clone(), usize::MAX);
+        assert_eq!(bps.record_failed_dial(&other), 1);
+        bps.insert_chain_peer(0, peer_id.clone(), usize::MAX);
+        assert_eq!(bps.record_failed_dial(&peer_id), 1);
     }
 
     #[test]

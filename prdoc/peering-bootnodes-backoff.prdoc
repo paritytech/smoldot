@@ -1,0 +1,10 @@
+changes:
+  - section: fixed
+    description: |
+      A peer whose connection attempts keep failing before the handshake
+      finishes is now retried after 2 seconds, then after twice as long on each
+      further failure, up to 5 minutes. Before, smoldot dialed such a peer again
+      every few seconds forever. The delay starts over once a handshake with the
+      peer finishes.
+fixes: []
+related: []
