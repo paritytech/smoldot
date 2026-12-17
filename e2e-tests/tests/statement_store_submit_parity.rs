@@ -255,6 +255,13 @@ async fn submit_answers_match_full_node() -> Result<(), anyhow::Error> {
             )),
         },
         Case {
+            name: "invalid_no_topics",
+            // Carries no proof either, so it pins the order: topics are checked before the proof.
+            hex: flawed("parity-no-topics", StatementFlaw::NoTopicsAndUnsigned),
+            prelude: Vec::new(),
+            expected: Expected::Same(resolved(json!({"status": "invalid", "reason": "noTopics"}))),
+        },
+        Case {
             name: "decode_failure",
             hex: "0xffff".to_owned(),
             prelude: Vec::new(),

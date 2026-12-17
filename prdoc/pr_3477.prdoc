@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      A subscribed statement topic is now covered by another replica while the
+      peer picked for the topic is banned. The replica that took the topic over
+      keeps it after the ban ends.
+fixes: [3470]

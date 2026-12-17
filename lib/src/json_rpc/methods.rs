@@ -475,6 +475,11 @@ define_methods! {
     /// batch with `remaining: 0`. Statements that peers already hold arrive later as live
     /// notifications without `remaining`, if a peer re-sends them. A delivered statement passed
     /// the expiry and proof checks of `statement_submit`. Signatures are not verified.
+    ///
+    /// A client that reads its notifications too slowly misses statements. Every subscription
+    /// then ends with a notification that carries `error` in place of `result`. Once the client
+    /// subscribes again, the peers on version 2 or 3 of the statement protocol send the matching
+    /// statements again. A peer on version 1 reads no filter and sends nothing again.
     statement_subscribeStatement(filter: TopicFilter) -> Cow<'a, str>,
     /// Unsubscribe from statement notifications.
     statement_unsubscribeStatement(subscription: String) -> bool,
@@ -1197,6 +1202,8 @@ pub enum InvalidReason {
     },
     /// The statement's expiry is not in the future.
     AlreadyExpired,
+    /// The statement has no topic, so topic-based routing cannot deliver it.
+    NoTopics,
 }
 
 /// Notification event for statement subscriptions.
@@ -1222,9 +1229,19 @@ pub enum StatementEvent {
 #[serde(rename_all = "camelCase")]
 pub struct LifecycleState {
     pub phase: LifecyclePhase,
-    /// Number of peers currently connected on this chain.
-    pub num_peers: u32,
+    pub peers: LifecyclePeers,
     pub health: LifecycleHealth,
+}
+
+/// Number of peers with an open substream, per notifications protocol. Statements count every
+/// version of the protocol, and are always 0 if the chain runs without the statement protocol.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LifecyclePeers {
+    pub block_announces: u32,
+    pub transactions: u32,
+    pub grandpa: u32,
+    pub statement: u32,
 }
 
 /// Bootstrap progress of a chain.
@@ -1667,16 +1684,23 @@ mod tests {
 
     #[test]
     fn lifecycle_state_serialization() {
-        use super::{LifecycleHealth, LifecyclePhase, LifecycleStallReason, LifecycleState};
+        use super::{
+            LifecycleHealth, LifecyclePeers, LifecyclePhase, LifecycleStallReason, LifecycleState,
+        };
 
         let connecting = LifecycleState {
             phase: LifecyclePhase::Connecting,
-            num_peers: 0,
+            peers: LifecyclePeers {
+                block_announces: 0,
+                transactions: 0,
+                grandpa: 0,
+                statement: 0,
+            },
             health: LifecycleHealth::Ok,
         };
         assert_eq!(
             serde_json::to_string(&connecting).unwrap(),
-            r#"{"phase":{"kind":"connecting"},"numPeers":0,"health":{"kind":"ok"}}"#
+            r#"{"phase":{"kind":"connecting"},"peers":{"blockAnnounces":0,"transactions":0,"grandpa":0,"statement":0},"health":{"kind":"ok"}}"#
         );
 
         let syncing = LifecycleState {
@@ -1684,7 +1708,12 @@ mod tests {
                 at: 1200,
                 target: 29400,
             },
-            num_peers: 7,
+            peers: LifecyclePeers {
+                block_announces: 7,
+                transactions: 6,
+                grandpa: 5,
+                statement: 9,
+            },
             health: LifecycleHealth::Stalled {
                 reason: LifecycleStallReason::NoProgress,
             },
@@ -1692,7 +1721,7 @@ mod tests {
         let json = serde_json::to_string(&syncing).unwrap();
         assert_eq!(
             json,
-            r#"{"phase":{"kind":"syncing","at":1200,"target":29400},"numPeers":7,"health":{"kind":"stalled","reason":"noProgress"}}"#
+            r#"{"phase":{"kind":"syncing","at":1200,"target":29400},"peers":{"blockAnnounces":7,"transactions":6,"grandpa":5,"statement":9},"health":{"kind":"stalled","reason":"noProgress"}}"#
         );
         assert_eq!(
             serde_json::from_str::<LifecycleState>(&json).unwrap(),
@@ -1719,6 +1748,12 @@ mod tests {
             r#"{"status":"invalid","reason":"alreadyExpired"}"#
         );
 
+        let no_topics = StatementSubmitResult::Invalid(InvalidReason::NoTopics);
+        assert_eq!(
+            serde_json::to_string(&no_topics).unwrap(),
+            r#"{"status":"invalid","reason":"noTopics"}"#
+        );
+
         let too_large = StatementSubmitResult::Invalid(InvalidReason::EncodingTooLarge {
             submitted_size: 2_000_000,
             max_size: 1_048_575,
@@ -1729,7 +1764,7 @@ mod tests {
         );
 
         // Round-trips: the typed fields deserialize back from their wire strings.
-        for value in [new, no_proof, expired, too_large] {
+        for value in [new, no_proof, expired, no_topics, too_large] {
             let json = serde_json::to_string(&value).unwrap();
             assert_eq!(
                 serde_json::from_str::<StatementSubmitResult>(&json).unwrap(),

@@ -122,7 +122,9 @@ impl EncodedBloomFilter {
         let (rest, bits_len) =
             crate::util::nom_scale_compact_usize::<nom::error::Error<&[u8]>>(rest)
                 .map_err(|_| DecodeAffinityFilterError)?;
-        if rest.len() != bits_len * 8 {
+        if bits_len > MAX_BLOOM_BITS / u64::BITS as usize
+            || bits_len.checked_mul(8) != Some(rest.len())
+        {
             return Err(DecodeAffinityFilterError);
         }
         let mut bits = Vec::with_capacity(bits_len);
@@ -200,11 +202,7 @@ impl AffinityFilter {
     /// Check if topics match this affinity filter.
     ///
     /// Topics match if any of them is present in the bloom filter.
-    /// No topics always match (from broadcast statements).
     pub fn matches_statement(&self, topics: &[&Topic]) -> bool {
-        if topics.is_empty() {
-            return true;
-        }
         topics.iter().any(|t| self.bloom.contains(t))
     }
 
@@ -250,6 +248,16 @@ mod tests {
             (1..=MAX_NUM_HASHES).contains(&num_hashes),
             "num_hashes {num_hashes} out of allowed range 1..={MAX_NUM_HASHES}"
         );
+    }
+
+    #[test]
+    fn decode_rejects_overflowing_bits_len() {
+        let mut bytes = vec![0; 20];
+        bytes.extend_from_slice(
+            crate::util::encode_scale_compact_usize(usize::MAX / 8 + 2).as_ref(),
+        );
+        bytes.extend_from_slice(&[0; 8]);
+        assert!(AffinityFilter::decode(&bytes).is_err());
     }
 
     #[test]
@@ -389,12 +397,6 @@ mod tests {
     }
 
     #[test]
-    fn matches_empty_topics_is_broadcast() {
-        let filter = AffinityFilter::new(TEST_SEED, BLOOM_FALSE_POS_RATE, 1);
-        assert!(filter.matches_statement(&[]));
-    }
-
-    #[test]
     fn matches_inserted_topic() {
         let topic: Topic = [0xAA; 32];
         let mut filter = AffinityFilter::new(TEST_SEED, BLOOM_FALSE_POS_RATE, 1);
@@ -479,6 +481,5 @@ mod tests {
             BLOOM_FALSE_POS_RATE,
         );
         assert!(!filter.matches_statement(&[&[0x01; 32]]));
-        assert!(filter.matches_statement(&[]));
     }
 }

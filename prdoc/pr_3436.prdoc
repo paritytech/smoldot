@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      Fix a panic when a transaction is validated against a block that was
+      unpinned in the meantime. The validation is now retried against the
+      current best block.
+fixes: [3390]

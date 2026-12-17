@@ -16,7 +16,11 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 use crate::network_service::{self, BroadcastStatementResult};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString as _},
+    vec::Vec,
+};
 use core::{num::NonZero, time::Duration};
 use smoldot::json_rpc::methods::{HexString, InvalidReason, StatementSubmitResult, TopicFilter};
 use smoldot::json_rpc::parse;
@@ -119,8 +123,9 @@ impl StatementSubmitError {
 /// Validates a SCALE-encoded statement and broadcasts it to the network.
 ///
 /// The checks run in the order polkadot-sdk's `Store::submit` applies them - expiry, then size,
-/// then proof - so that a client submitting a statement failing several of them is told the same
-/// reason a full node would give. Checks needing a local store or chain state are skipped.
+/// then topics, then proof - so that a client submitting a statement failing several of them is
+/// told the same reason a full node would give. Checks needing a local store or chain state are
+/// skipped.
 ///
 /// The `broadcast` closure is only called if the statement is valid.
 pub async fn validate_and_broadcast_statement<F, Fut>(
@@ -151,6 +156,10 @@ where
         ));
     }
 
+    if statement.topics.is_empty() {
+        return Ok(StatementSubmitResult::Invalid(InvalidReason::NoTopics));
+    }
+
     if statement.proof.is_none() {
         return Ok(StatementSubmitResult::Invalid(InvalidReason::NoProof));
     }
@@ -166,9 +175,11 @@ where
 }
 
 /// Whether a statement received from a peer may be delivered to subscriptions: the checks of
-/// `statement_submit` that need no store, expiry and presence of a proof.
+/// `statement_submit` that need no store, expiry and presence of a topic and of a proof.
 pub(super) fn is_deliverable(statement: &codec::Statement, now_from_unix_epoch: Duration) -> bool {
-    !is_expired(statement, now_from_unix_epoch) && statement.proof.is_some()
+    !is_expired(statement, now_from_unix_epoch)
+        && !statement.topics.is_empty()
+        && statement.proof.is_some()
 }
 
 /// The most significant 32 bits of `expiry` hold a UNIX timestamp in seconds. A statement expiring
@@ -202,6 +213,24 @@ impl StatementSubscription {
         }
         true
     }
+}
+
+/// Builds the notification that ends a statement subscription whose client missed statements.
+///
+/// It carries `error` in place of `result`, the form in which a jsonrpsee server closes a
+/// subscription and on which a jsonrpsee client ends its stream.
+pub(super) fn subscription_closed_notification(subscription: &str) -> String {
+    parse::build_request(&parse::Request {
+        id_json: None,
+        method: "statement_statement",
+        params_json: Some(
+            &serde_json::json!({
+                "subscription": subscription,
+                "error": "Statements were missed because the notifications are read too slowly. Subscribe again.",
+            })
+            .to_string(),
+        ),
+    })
 }
 
 /// Set of active statement subscriptions together with a reverse index mapping each topic to the
@@ -299,6 +328,13 @@ impl StatementSubscriptions {
         true
     }
 
+    /// Removes every subscription and returns their IDs.
+    pub(super) fn clear(&mut self) -> Vec<String> {
+        self.by_topic.clear();
+        self.wildcard.clear();
+        self.subscriptions.drain().map(|(id, _)| id).collect()
+    }
+
     pub(super) fn shrink_to_fit(&mut self) {
         self.subscriptions.shrink_to_fit();
         for ids in self.by_topic.values_mut() {
@@ -386,7 +422,6 @@ impl StatementSubscriptions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::ToString as _;
     use core::time::Duration;
     use futures_lite::future::block_on;
 
@@ -425,7 +460,7 @@ mod tests {
             decryption_key: None,
             expiry,
             channel: None,
-            topics: Vec::new(),
+            topics: vec![[0; 32]],
             data,
         })
         .unwrap()
@@ -506,8 +541,26 @@ mod tests {
     }
 
     #[test]
-    fn is_deliverable_requires_proof_and_future_expiry() {
+    fn validate_and_broadcast_no_topics() {
+        // The statement also has no proof: the topics check runs before the proof check.
+        let mut statement = decoded_statement(false, FUTURE_EXPIRY);
+        statement.topics.clear();
+        let encoded = codec::encode_statement(&statement).unwrap();
+        let result = block_on(validate_and_broadcast_statement(&encoded, NOW, |_| async {
+            unreachable!()
+        }));
+        assert_eq!(
+            result,
+            Ok(StatementSubmitResult::Invalid(InvalidReason::NoTopics))
+        );
+    }
+
+    #[test]
+    fn is_deliverable_requires_topic_proof_and_future_expiry() {
         assert!(is_deliverable(&decoded_statement(true, FUTURE_EXPIRY), NOW));
+        let mut no_topics = decoded_statement(true, FUTURE_EXPIRY);
+        no_topics.topics.clear();
+        assert!(!is_deliverable(&no_topics, NOW));
         assert!(!is_deliverable(
             &decoded_statement(false, FUTURE_EXPIRY),
             NOW
@@ -775,5 +828,31 @@ mod tests {
         // The topic entry must have been cleaned up, so a matching statement finds nothing.
         let matches = subs.matching(&[batch_entry(0xaa, vec![t1])]);
         assert!(matches.is_empty());
+    }
+
+    #[test]
+    fn subscription_closed_notification_carries_error() {
+        let notification: serde_json::Value =
+            serde_json::from_str(&subscription_closed_notification("abcd")).unwrap();
+        assert_eq!(notification["method"], "statement_statement");
+        assert_eq!(notification["params"]["subscription"], "abcd");
+        assert!(notification["params"]["error"].is_string());
+        assert!(notification["params"].get("result").is_none());
+        assert!(notification.get("id").is_none());
+    }
+
+    #[test]
+    fn clear_returns_ids_and_cleans_reverse_index() {
+        let t1 = [1u8; 32];
+        let mut subs = make_subscriptions(vec![
+            ("a", TopicFilter::match_any(vec![t1]).unwrap(), None),
+            ("b", TopicFilter::Any, None),
+        ]);
+
+        let mut ids = subs.clear();
+        ids.sort();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(subs.is_empty());
+        assert!(subs.matching(&[batch_entry(0xaa, vec![t1])]).is_empty());
     }
 }

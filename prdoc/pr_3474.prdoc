@@ -1,7 +1,0 @@
-changes:
-  - section: changed
-    description: |
-      The statement protocol now uses statement/3 first, then falls back to
-      statement/2 and statement/1. Only peers on statement/3 are taken as
-      replicas of a topic when picking the peers that receive a submitted
-      statement.

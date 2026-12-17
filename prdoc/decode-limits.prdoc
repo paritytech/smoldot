@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      Fix out-of-memory when decoding a Merkle proof that reuses the same node many times.
+  - section: fixed
+    description: |
+      Fix a crash when decoding a statement protocol bloom filter with a very large length.

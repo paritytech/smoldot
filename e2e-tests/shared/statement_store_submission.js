@@ -17,7 +17,8 @@
 
 // Statement-store submission test body — runs on either host via the ctx
 // abstraction. Submits a pre-signed statement and asserts smoldot accepts it
-// as new. Gossip to the collators happens asynchronously after the body
+// as new, then checks `peers.statement` in the lifecycle state and the
+// statement submit metrics. Gossip to the collators happens asynchronously after the body
 // returns; the runner awaits `ctx.cleanup()` (→ `client.terminate()`), which
 // keeps smoldot alive long enough for that propagation — the Rust side
 // asserts on the statement reaching the full nodes.
@@ -79,4 +80,48 @@ export default async function statementStoreSubmission(ctx) {
   if (!ok) {
     throw new Error(`statement_submit never returned status "new": ${JSON.stringify(submitResult)}`);
   }
+
+  await checkStatementPeers(rpc, report, para);
+  await checkSubmitMetrics(rpc, report, para);
+}
+
+// The lifecycle state is only refreshed while it has a subscriber, so the first notification can
+// still carry the initial value.
+async function checkStatementPeers(rpc, report, chain) {
+  const subId = await rpc.sendRpcAndWait(chain, "lifecycle_unstable_follow", [], 30_000);
+  let last;
+  const found = await rpc.readJsonRpcUntil(
+    chain,
+    (msg) => {
+      if (msg.method !== "lifecycle_unstable_followEvent") return undefined;
+      if (msg.params?.subscription !== subId) return undefined;
+      last = msg.params.result;
+      return last.peers.statement > 0 ? last : undefined;
+    },
+    Date.now() + 30_000,
+  );
+  report(
+    "lifecycle reports statement peers",
+    found !== undefined,
+    `peers=${JSON.stringify(last?.peers)}`,
+  );
+  await rpc.sendRpcAndWait(chain, "lifecycle_unstable_unfollow", [subId], 30_000);
+}
+
+async function checkSubmitMetrics(rpc, report, chain) {
+  const { metrics } = await rpc.sendRpcAndWait(chain, "sudo_unstable_metrics", [], 30_000);
+  const metric = (name) => {
+    const m = metrics.find((m) => m.name === name);
+    if (!m) throw new Error(`${name} missing from sudo_unstable_metrics`);
+    return m;
+  };
+  const sent =
+    metric("statementsSubmittedTotal").entries.find((e) => e.labels.outcome === "sent")?.value ?? 0;
+  const recipients = metric("statementSubmitRecipientsTotal").entries[0].value;
+  report("statementsSubmittedTotal counts the submit", sent >= 1, `sent=${sent}`);
+  report(
+    "statementSubmitRecipientsTotal counts the peers",
+    recipients >= sent,
+    `recipients=${recipients} sent=${sent}`,
+  );
 }
