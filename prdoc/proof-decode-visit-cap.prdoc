@@ -1,5 +1,0 @@
-changes:
-  - section: fixed
-    description: |
-      Fix a long CPU stall when decoding a Merkle proof with many invalid tries
-      that share the same nodes.
