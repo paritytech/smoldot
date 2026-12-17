@@ -2309,6 +2309,29 @@ impl<TSrc, TRq> BuildChainInformation<TSrc, TRq> {
 
                     get.inject_value(value.map(|(val, ver)| (iter::once(val), ver)))
                 }
+                chain_information::build::InProgress::StorageExists(get) => {
+                    // TODO: child tries not supported
+                    let (proof, downloaded_source) = calls.get(&get.call_in_progress()).unwrap();
+                    let exists = match proof.storage_value_exists(
+                        &self.inner.warped_header_state_root,
+                        get.key().as_ref(),
+                    ) {
+                        Ok(v) => v,
+                        Err(proof_decode::IncompleteProofError { .. }) => {
+                            return (
+                                self.inner,
+                                Err(BuildChainInformationError::SourceMisbehavior(
+                                    SourceMisbehavior {
+                                        source_id: *downloaded_source,
+                                        error: SourceMisbehaviorTy::MerkleProofEntriesMissing,
+                                    },
+                                )),
+                            );
+                        }
+                    };
+
+                    get.inject_exists(exists)
+                }
                 chain_information::build::InProgress::NextKey(nk) => {
                     // TODO: child tries not supported
                     let (proof, downloaded_source) = calls.get(&nk.call_in_progress()).unwrap();

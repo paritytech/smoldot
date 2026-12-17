@@ -75,6 +75,12 @@ fn validate_from_proof() {
                 validation_in_progress =
                     get.inject_value(value.map(|(val, ver)| (iter::once(val), ver)));
             }
+            runtime_call::RuntimeCall::StorageExists(req) => {
+                let exists = call_proof
+                    .storage_value_exists(main_trie_root, req.key().as_ref())
+                    .unwrap();
+                validation_in_progress = req.inject_exists(exists);
+            }
             runtime_call::RuntimeCall::NextKey(nk) => {
                 let next_key = call_proof
                     .next_key(
