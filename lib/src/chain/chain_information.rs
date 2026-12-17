@@ -145,10 +145,12 @@ impl<'a> From<ChainInformationRef<'a>> for ChainInformation {
                 },
                 ChainInformationConsensusRef::Babe {
                     slots_per_epoch,
+                    slot_duration,
                     finalized_next_epoch_transition,
                     finalized_block_epoch_information,
                 } => ChainInformationConsensus::Babe {
                     slots_per_epoch,
+                    slot_duration,
                     finalized_block_epoch_information: finalized_block_epoch_information
                         .map(|i| Box::new(i.into())),
                     finalized_next_epoch_transition: Box::new(
@@ -185,6 +187,11 @@ pub enum ChainInformationConsensus {
     Babe {
         /// Number of slots per epoch. Configured at the genesis block and never touched later.
         slots_per_epoch: NonZero<u64>,
+
+        /// Duration of a slot in milliseconds, as returned by the `BabeApi_configuration` runtime
+        /// function. `None` if unknown, for example when starting from a checkpoint, in which
+        /// case blocks aren't checked against the current time.
+        slot_duration: Option<NonZero<u64>>,
 
         /// Babe epoch information about the epoch the finalized block belongs to.
         ///
@@ -471,10 +478,12 @@ impl<'a> From<&'a ChainInformation> for ChainInformationRef<'a> {
                 },
                 ChainInformationConsensus::Babe {
                     slots_per_epoch,
+                    slot_duration,
                     finalized_block_epoch_information,
                     finalized_next_epoch_transition,
                 } => ChainInformationConsensusRef::Babe {
                     slots_per_epoch: *slots_per_epoch,
+                    slot_duration: *slot_duration,
                     finalized_block_epoch_information: finalized_block_epoch_information
                         .as_ref()
                         .map(|i| (&**i).into()),
@@ -505,6 +514,9 @@ pub enum ChainInformationConsensusRef<'a> {
     Babe {
         /// See equivalent field in [`ChainInformationConsensus`].
         slots_per_epoch: NonZero<u64>,
+
+        /// See equivalent field in [`ChainInformationConsensus`].
+        slot_duration: Option<NonZero<u64>>,
 
         /// See equivalent field in [`ChainInformationConsensus`].
         finalized_block_epoch_information: Option<BabeEpochInformationRef<'a>>,

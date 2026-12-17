@@ -89,6 +89,10 @@ pub enum ConfigConsensus<'a> {
         /// Number of slots per epoch in the Babe configuration.
         slots_per_epoch: NonZero<u64>,
 
+        /// Duration of a slot in milliseconds. If `None`, the block's slot isn't checked against
+        /// the current time.
+        slot_duration: Option<NonZero<u64>>,
+
         /// Epoch the parent block belongs to. Must be `None` if and only if the parent block's
         /// number is 0, as block #0 doesn't belong to any epoch.
         parent_block_epoch: Option<chain_information::BabeEpochInformationRef<'a>>,
@@ -263,6 +267,7 @@ pub fn verify(config: Config) -> Result<Success, Error> {
             parent_block_epoch,
             parent_block_next_epoch,
             slots_per_epoch,
+            slot_duration,
             now_from_unix_epoch,
         } => {
             if config.block_header.digest.has_any_aura() {
@@ -276,6 +281,7 @@ pub fn verify(config: Config) -> Result<Success, Error> {
                 parent_block_epoch,
                 parent_block_next_epoch,
                 slots_per_epoch,
+                slot_duration,
                 now_from_unix_epoch,
             });
 
