@@ -1638,3 +1638,53 @@ fn multi_stream_reset_stream_frame_while_inbound_awaits_api() {
         "unexpected events after the late accept: {events:?}"
     );
 }
+
+#[test]
+fn multi_stream_request_not_starved_by_ping_resets() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    harness.pump(true, true);
+    for id in 1..harness.next_channel_id {
+        harness.kill_channel(id);
+    }
+
+    let request = harness.alice.network.start_request(
+        harness.alice.conn_id,
+        "/test-req/1".into(),
+        Some(b"req".to_vec()),
+        Duration::from_secs(1),
+        64,
+    );
+    harness.deliver_coord_to_conn(Side::Alice);
+
+    // The remote completes every opening, and resets the substream at once.
+    let mut events = Vec::new();
+    for _ in 0..5 {
+        assert!(
+            harness
+                .alice
+                .task
+                .as_ref()
+                .unwrap()
+                .desired_outbound_substreams()
+                >= 1
+        );
+        let id = harness.alloc_channel();
+        harness.alice.task.as_mut().unwrap().add_substream(id, true);
+        harness.channel_read_write(Side::Alice, id);
+        harness.channels.remove(&id);
+        harness.alice.task.as_mut().unwrap().reset_substream(&id);
+        harness.drain_conn_to_coord(Side::Alice);
+        while let Some(event) = harness.alice.network.next_event() {
+            events.push(event);
+        }
+    }
+
+    assert!(
+        events.iter().any(
+            |event| matches!(event, Event::Response { substream_id, .. } if *substream_id == request)
+        ),
+        "{events:?}"
+    );
+}
