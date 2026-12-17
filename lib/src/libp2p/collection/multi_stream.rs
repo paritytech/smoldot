@@ -87,6 +87,12 @@ enum MultiStreamConnectionTaskInner<TNow, TSubId> {
         notifications_in_close_acknowledgments:
             hashbrown::HashSet<established::SubstreamId, fnv::FnvBuildHasher>,
 
+        /// Inbound notifications substreams that the coordinator has closed. The coordinator
+        /// doesn't acknowledge the [`ConnectionToCoordinatorInner::NotificationsInClose`] of
+        /// these substreams.
+        notifications_in_close_requested:
+            hashbrown::HashSet<established::SubstreamId, fnv::FnvBuildHasher>,
+
         /// After a [`ConnectionToCoordinatorInner::BitswapInClose`] is emitted, an entry is
         /// added to this set. If the coordinator sends a
         /// [`CoordinatorToConnectionInner::CloseInBitswap`] for a substream in this set, the
@@ -208,6 +214,7 @@ where
                 outbound_substreams_map,
                 handshake_finished_message_to_send,
                 notifications_in_close_acknowledgments,
+                notifications_in_close_requested,
                 bitswap_in_close_acknowledgments,
                 inbound_accept_cancel_events,
                 ..
@@ -283,7 +290,9 @@ where
                         Some(ConnectionToCoordinatorInner::NotificationIn { id, notification })
                     }
                     Some(established::Event::NotificationsInClose { id, outcome, .. }) => {
-                        notifications_in_close_acknowledgments.insert(id);
+                        if !notifications_in_close_requested.remove(&id) {
+                            notifications_in_close_acknowledgments.insert(id);
+                        }
                         Some(ConnectionToCoordinatorInner::NotificationsInClose { id, outcome })
                     }
                     Some(established::Event::NotificationsOutResult { id, result }) => {
@@ -682,12 +691,15 @@ where
                 MultiStreamConnectionTaskInner::Established {
                     established,
                     notifications_in_close_acknowledgments,
+                    notifications_in_close_requested,
                     ..
                 },
             ) => {
-                if !notifications_in_close_acknowledgments.remove(&substream_id) {
-                    established
-                        .close_in_notifications_substream(substream_id, now.clone() + timeout);
+                if !notifications_in_close_acknowledgments.remove(&substream_id)
+                    && established
+                        .close_in_notifications_substream(substream_id, now.clone() + timeout)
+                {
+                    notifications_in_close_requested.insert(substream_id);
                 }
             }
             (
@@ -775,6 +787,26 @@ where
                 | MultiStreamConnectionTaskInner::ShutdownAcked { .. },
             ) => unreachable!(),
             (CoordinatorToConnectionInner::ShutdownFinishedAck, _) => unreachable!(),
+        }
+    }
+
+    /// Returns the number of substreams whose closing must still be acknowledged by the
+    /// coordinator, and the number of inbound notifications substreams that the coordinator has
+    /// closed and that haven't finished closing.
+    #[cfg(test)]
+    pub fn tracked_closes(&self) -> (usize, usize) {
+        match &self.connection {
+            MultiStreamConnectionTaskInner::Established {
+                notifications_in_close_acknowledgments,
+                notifications_in_close_requested,
+                bitswap_in_close_acknowledgments,
+                ..
+            } => (
+                notifications_in_close_acknowledgments.len()
+                    + bitswap_in_close_acknowledgments.len(),
+                notifications_in_close_requested.len(),
+            ),
+            _ => (0, 0),
         }
     }
 
@@ -1035,6 +1067,8 @@ where
                                 Default::default(),
                             ),
                             notifications_in_close_acknowledgments:
+                                hashbrown::HashSet::with_capacity_and_hasher(2, Default::default()),
+                            notifications_in_close_requested:
                                 hashbrown::HashSet::with_capacity_and_hasher(2, Default::default()),
                             bitswap_in_close_acknowledgments:
                                 hashbrown::HashSet::with_capacity_and_hasher(2, Default::default()),

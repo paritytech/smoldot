@@ -885,7 +885,12 @@ where
     /// Panics if the [`SubstreamId`] doesn't correspond to a notifications substream, or if the
     /// notifications substream isn't in the appropriate state.
     ///
-    pub fn close_in_notifications_substream(&mut self, substream_id: SubstreamId, timeout: TNow) {
+    /// Returns `true` if an [`Event::NotificationsInClose`] will be generated for this substream.
+    pub fn close_in_notifications_substream(
+        &mut self,
+        substream_id: SubstreamId,
+        timeout: TNow,
+    ) -> bool {
         let substream_id = match substream_id.0 {
             SubstreamIdInner::SingleStream(id) => id,
             _ => panic!(),
@@ -894,15 +899,16 @@ where
         // The substream might have been reset by the remote (and thus removed from the yamux state
         // machine) while the accept and close messages were in flight. See issue #3304.
         if !self.inner.yamux.has_substream(substream_id) {
-            return;
+            return false;
         }
 
-        self.inner.yamux[substream_id]
+        let will_report = self.inner.yamux[substream_id]
             .as_mut()
             .unwrap()
             .0
             .close_in_notifications_substream(timeout);
         self.inner.yamux.mark_substream_write_ready(substream_id);
+        will_report
     }
 
     /// Responds to an incoming request. Must be called in response to a [`Event::RequestIn`].

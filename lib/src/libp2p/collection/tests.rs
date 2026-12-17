@@ -27,7 +27,7 @@ use crate::libp2p::{
     read_write::{IncomingBytesTakeLeb128Error, ReadWrite},
 };
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::{cmp, mem, time::Duration};
+use core::{cmp, iter, mem, time::Duration};
 
 /// Maximum size of the byte pipe between the two connection tasks.
 const BUF: usize = 65536;
@@ -1636,5 +1636,287 @@ fn multi_stream_reset_stream_frame_while_inbound_awaits_api() {
                 if *substream_id == alice_inbound
         ),
         "unexpected events after the late accept: {events:?}"
+    );
+}
+
+/// Same crossing as [`multi_stream_close_in_notifications_crossing_remote_reset`], but the remote
+/// gracefully closes (`FIN`) the substream instead of resetting it. The substream then still
+/// exists, refused, when the close that follows the dismissed accept reaches it: like
+/// `light-base`'s connection task, the platform doesn't touch the substream again while the
+/// cancellation is being sent, but delivers the coordinator's messages.
+#[test]
+fn multi_stream_close_in_notifications_crossing_remote_fin() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let s = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+
+    // Both messages stay queued in Alice's coordinator while the remote's `FIN` arrives.
+    harness
+        .alice
+        .network
+        .accept_in_notifications(s, b"hi".to_vec(), 1024);
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(s, Duration::from_secs(5));
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    harness.channel_read_write(Side::Alice, notif_channel);
+    harness.drain_conn_to_coord(Side::Alice);
+    let events_fin = iter::from_fn(|| harness.alice.network.next_event())
+        .map(|ev| (Side::Alice, ev))
+        .collect::<Vec<_>>();
+    assert!(events_fin.iter().any(|(_, ev)| matches!(
+        ev,
+        Event::NotificationsInClose { substream_id, .. } if *substream_id == s
+    )));
+
+    let events_final = harness.pump(true, true);
+    assert!(
+        !events_fin
+            .iter()
+            .chain(&events_final)
+            .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
+    );
+}
+
+/// Same crossing as [`multi_stream_reject_in_notifications_double_send_after_remote_reset`], but
+/// the remote gracefully closes (`FIN`) the substream instead of resetting it. The rejection that
+/// confirms the cancellation then reaches a substream that still exists, already refused.
+#[test]
+fn multi_stream_reject_in_notifications_double_send_after_remote_fin() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let s = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+
+    // The remote's `FIN` is read and the cancellation is pulled, but not yet sent, when Alice
+    // rejects the substream.
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    harness.channel_read_write(Side::Alice, notif_channel);
+    let mut pulled = Vec::new();
+    loop {
+        let (task, message) = harness
+            .alice
+            .task
+            .take()
+            .unwrap()
+            .pull_message_to_coordinator();
+        harness.alice.task = task;
+        match message {
+            Some(m) => pulled.push(m),
+            None => break,
+        }
+    }
+    harness.alice.network.reject_in_notifications(s);
+    harness.deliver_coord_to_conn(Side::Alice);
+
+    // The cancellation reaches the coordinator, which confirms it with a second rejection.
+    for message in pulled {
+        harness
+            .alice
+            .network
+            .inject_connection_message(harness.alice.conn_id, message);
+    }
+    let mut events_final = iter::from_fn(|| harness.alice.network.next_event())
+        .map(|ev| (Side::Alice, ev))
+        .collect::<Vec<_>>();
+    harness.deliver_coord_to_conn(Side::Alice);
+    events_final.extend(harness.pump(true, true));
+    assert!(
+        !events_final
+            .iter()
+            .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
+    );
+}
+
+#[test]
+fn multi_stream_in_notifications_cancelled_before_answer_is_acknowledged() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInOpen { .. })),
+        "{events:?}"
+    );
+
+    // The remote closes the substream before the API has answered.
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Alice
+            && matches!(ev, Event::NotificationsInOpenCancel { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn multi_stream_in_notifications_closed_by_api_then_remote_is_forgotten() {
+    let mut harness = MultiHarness::new();
+    let (_, bob_sub, alice_sub) = open_accepted_notifications(&mut harness);
+
+    // The API closes the substream, and the remote answers by closing it as well.
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(alice_sub, Duration::from_secs(5));
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 1)
+    );
+    harness.bob.network.close_out_notifications(bob_sub);
+    let events = harness.pump(true, true);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInClose { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn in_notifications_closed_by_api_then_remote_is_forgotten() {
+    let mut harness = Harness::new();
+    harness.pump(true, true);
+
+    let bob_sub = harness.bob.network.open_out_notifications(
+        harness.bob.conn_id,
+        "/test-notif/1.0.0".to_string(),
+        Duration::from_secs(10),
+        b"hello".to_vec(),
+        1024,
+    );
+    let events = harness.pump(true, true);
+    let alice_inbound = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::InboundNegotiated { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report InboundNegotiated");
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    let alice_sub = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+    harness
+        .alice
+        .network
+        .accept_in_notifications(alice_sub, b"hi".to_vec(), 1024);
+    harness.pump(true, true);
+
+    // The API closes the substream, and the remote answers by closing it as well.
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(alice_sub, Duration::from_secs(5));
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 1)
+    );
+    harness.bob.network.close_out_notifications(bob_sub);
+    let events = harness.pump(true, true);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInClose { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
     );
 }
