@@ -414,6 +414,8 @@ where
                         // multistream-select protocol error is due to the fact that the remote
                         // assumes that the multistream-select negotiation always succeeds. As such,
                         // we treat this situation as "negotiation has failed gracefully".
+                        // Nothing else might wake the substream up to close it.
+                        read_write.wake_up_asap();
                         (Some(SubstreamInner::InboundFailed), None)
                     }
                     Err(err) => (
@@ -878,7 +880,9 @@ where
             ),
             SubstreamInner::RequestInApiWait => (Some(SubstreamInner::RequestInApiWait), None),
             SubstreamInner::RequestInRespond { mut response } => {
-                if response.is_empty() {
+                // The remote can stop reading before the end of the response, for example with
+                // a `STOP_SENDING`, in which case the rest can never be sent.
+                if response.is_empty() || read_write.write_bytes_queueable.is_none() {
                     read_write.close_write();
                     (None, None)
                 } else {
@@ -1048,12 +1052,22 @@ where
                 // to send back.
                 read_write.write_from_vec_deque(&mut payload_out);
                 if payload_out.is_empty() {
-                    if let Ok(Some(ping)) = read_write.incoming_bytes_take(32) {
-                        payload_out.extend(ping);
+                    match read_write.incoming_bytes_take(32) {
+                        Ok(Some(ping)) => payload_out.extend(ping),
+                        Ok(None) => {}
+                        // The remote won't send pings anymore. Close our side as well, as
+                        // otherwise the substream would stay half-open forever.
+                        Err(read_write::IncomingBytesTakeError::ReadClosed) => {
+                            read_write.close_write()
+                        }
                     }
                 }
 
-                (Some(SubstreamInner::PingIn { payload_out }), None)
+                if read_write.is_dead() {
+                    (None, None)
+                } else {
+                    (Some(SubstreamInner::PingIn { payload_out }), None)
+                }
             }
 
             SubstreamInner::PingOutFailed { mut queued_pings } => {
@@ -1984,4 +1998,134 @@ pub enum BitswapInClosedErr {
     SubstreamClosed,
     /// Substream has been reset.
     SubstreamReset,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Event, InboundTy, Substream};
+    use crate::libp2p::read_write::ReadWrite;
+    use core::time::Duration;
+
+    fn step(
+        substream: Substream<Duration>,
+        incoming_buffer: Vec<u8>,
+        read_closed: bool,
+    ) -> (
+        Option<Substream<Duration>>,
+        Option<Event>,
+        ReadWrite<Duration>,
+    ) {
+        step_with_write(substream, incoming_buffer, read_closed, true)
+    }
+
+    fn step_with_write(
+        substream: Substream<Duration>,
+        incoming_buffer: Vec<u8>,
+        read_closed: bool,
+        write_open: bool,
+    ) -> (
+        Option<Substream<Duration>>,
+        Option<Event>,
+        ReadWrite<Duration>,
+    ) {
+        let mut read_write = ReadWrite {
+            now: Duration::ZERO,
+            incoming_buffer,
+            expected_incoming_bytes: if read_closed { None } else { Some(0) },
+            read_bytes: 0,
+            write_buffers: Vec::new(),
+            write_bytes_queued: 0,
+            write_bytes_queueable: if write_open { Some(4096) } else { None },
+            wake_up_after: None,
+        };
+        let (substream, event) = substream.read_write(&mut read_write);
+        (substream, event, read_write)
+    }
+
+    #[test]
+    fn inbound_ping_ends_after_remote_closes() {
+        let negotiation = [&b"\x13/multistream/1.0.0\n"[..], &b"\x0c/ping/1.0.0\n"[..]].concat();
+        let (Some(mut substream), Some(Event::InboundNegotiated(protocol)), _) =
+            step(Substream::ingoing(64), negotiation, false)
+        else {
+            panic!()
+        };
+        assert_eq!(protocol, "/ping/1.0.0");
+        substream.accept_inbound(InboundTy::Ping);
+        let (Some(substream), None, _) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+
+        // A ping is echoed, then the remote closes its writing side.
+        let (Some(substream), None, _) = step(substream, vec![7; 32], false) else {
+            panic!()
+        };
+        let (Some(substream), None, read_write) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+        assert_eq!(read_write.write_buffers.concat(), vec![7; 32]);
+        let (substream, None, read_write) = step(substream, Vec::new(), true) else {
+            panic!()
+        };
+        assert!(read_write.write_bytes_queueable.is_none());
+        assert!(substream.is_none());
+    }
+
+    #[test]
+    fn inbound_request_ends_when_remote_stops_reading_the_response() {
+        let negotiation = [&b"\x13/multistream/1.0.0\n"[..], &b"\x05/req\n"[..]].concat();
+        let (Some(mut substream), Some(Event::InboundNegotiated(_)), _) =
+            step(Substream::ingoing(64), negotiation, false)
+        else {
+            panic!()
+        };
+        substream.accept_inbound(InboundTy::Request {
+            request_max_size: Some(64),
+        });
+        let (Some(substream), None, _) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+        let (Some(substream), None, read_write) = step(substream, b"\x03req".to_vec(), true) else {
+            panic!()
+        };
+        let (Some(mut substream), Some(Event::RequestIn { request }), _) =
+            step(substream, read_write.incoming_buffer, true)
+        else {
+            panic!()
+        };
+        assert_eq!(request, b"req");
+
+        // The remote stops reading, for example with a `STOP_SENDING`, before the response is sent.
+        substream.respond_in_request(Ok(vec![1; 16])).unwrap();
+        let (substream, None, _) = step_with_write(substream, Vec::new(), true, false) else {
+            panic!()
+        };
+        assert!(substream.is_none());
+    }
+
+    #[test]
+    fn rejected_inbound_closes_after_remote_gives_up() {
+        let negotiation = [&b"\x13/multistream/1.0.0\n"[..], &b"\x05/foo\n"[..]].concat();
+        let (Some(mut substream), Some(Event::InboundNegotiated(_)), _) =
+            step(Substream::ingoing(64), negotiation, false)
+        else {
+            panic!()
+        };
+        substream.reject_inbound();
+        let (Some(substream), None, read_write) = step(substream, Vec::new(), false) else {
+            panic!()
+        };
+        assert_eq!(read_write.write_buffers.concat(), b"\x03na\n");
+
+        // The remote gives up by closing its writing side. Platforms don't wake a substream up
+        // after the end of its data, so the substream must ask for it to finish closing.
+        let (Some(substream), None, read_write) = step(substream, Vec::new(), true) else {
+            panic!()
+        };
+        assert_eq!(read_write.wake_up_after, Some(Duration::ZERO));
+        let (substream, None, _) = step(substream, Vec::new(), true) else {
+            panic!()
+        };
+        assert!(substream.is_none());
+    }
 }
