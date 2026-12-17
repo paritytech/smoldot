@@ -3212,3 +3212,47 @@ fn shared_subtries_expansion_is_bounded() {
         Err(super::Error::TooManyEntries)
     ));
 }
+
+#[test]
+fn failing_roots_share_expansion_budget() {
+    // Shared subtree: a leaf, then 3 levels of branches whose 16 children all point to the
+    // node below. About 4,400 nodes to walk, but only 4 proof entries.
+    let mut nodes = Vec::new();
+    let mut node = vec![0x40, 128];
+    node.extend_from_slice(&[0xaa; 32]);
+    for _ in 0..3 {
+        let hash = blake2_rfc::blake2b::blake2b(32, &[], &node);
+        nodes.push(node);
+        node = vec![0x80, 0xff, 0xff];
+        for _ in 0..16 {
+            node.push(128);
+            node.extend_from_slice(hash.as_bytes());
+        }
+    }
+    let shared_hash = blake2_rfc::blake2b::blake2b(32, &[], &node);
+    nodes.push(node);
+
+    // 100 roots. Child 0 is the shared subtree. Child 1 is an inline node that fails to decode,
+    // so each root is discarded after walking the subtree. `n` makes each root unique.
+    for n in 0..100u16 {
+        let mut root = vec![0x80, 0x03, 0x00, 128];
+        root.extend_from_slice(shared_hash.as_bytes());
+        root.push(12);
+        root.extend_from_slice(&[0x00, n.to_le_bytes()[0], n.to_le_bytes()[1]]);
+        nodes.push(root);
+    }
+
+    let mut proof = crate::util::encode_scale_compact_usize(nodes.len())
+        .as_ref()
+        .to_vec();
+    for node in &nodes {
+        proof.extend_from_slice(crate::util::encode_scale_compact_usize(node.len()).as_ref());
+        proof.extend_from_slice(node);
+    }
+
+    // Each root alone stays under the limit; together they go over it.
+    assert!(matches!(
+        super::decode_and_verify_proof(super::Config { proof }),
+        Err(super::Error::TooManyEntries)
+    ));
+}
