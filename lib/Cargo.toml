@@ -53,7 +53,7 @@ libsecp256k1 = { version = "0.7.1", default-features = false, features = ["stati
 # The log` crate is forbidden, as it is very impolite to emit logs from a library.
 merlin = { version = "3.0", default-features = false }
 nom = { version = "8.0.0", default-features = false, features = ["alloc"] }
-num-bigint = { version = "0.4.3", default-features = false }
+num-bigint = { version = "0.5.1", default-features = false }
 num-rational = { version = "0.4.1", default-features = false, features = ["num-bigint"] }
 num-traits = { version = "0.2.19", default-features = false }
 poly1305 = { version = "0.9.1", default-features = false }
