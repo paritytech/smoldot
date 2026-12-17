@@ -1,0 +1,6 @@
+changes:
+  - section: fixed
+    description: |
+      BABE blocks whose slot is more than 30 seconds in the future compared
+      to the local clock are now rejected. Before, a single validator could
+      make many blocks for future slots at once and take over the best block.
