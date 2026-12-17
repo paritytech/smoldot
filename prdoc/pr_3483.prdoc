@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      Yamux now delivers all the data of a frame with the FIN flag before
+      closing the reading side of the substream. Before, part of that data
+      could be lost.
+related: [3415]
