@@ -84,6 +84,8 @@ pub enum ChainInformationBuild {
 pub enum InProgress {
     /// Loading a storage value is required in order to continue.
     StorageGet(StorageGet),
+    /// Knowing whether a storage value exists is required in order to continue.
+    StorageExists(StorageExists),
     /// Obtaining the Merkle value of the closest descendant of a trie node is required in order
     /// to continue.
     ClosestDescendantMerkleValue(ClosestDescendantMerkleValue),
@@ -239,6 +241,7 @@ impl InProgress {
     pub fn remaining_calls(&self) -> impl Iterator<Item = RuntimeCall> {
         let inner = match self {
             InProgress::StorageGet(StorageGet(_, shared)) => shared,
+            InProgress::StorageExists(StorageExists(_, shared)) => shared,
             InProgress::ClosestDescendantMerkleValue(ClosestDescendantMerkleValue(_, shared)) => {
                 shared
             }
@@ -252,6 +255,7 @@ impl InProgress {
     pub fn call_in_progress(&self) -> RuntimeCall {
         let inner = match self {
             InProgress::StorageGet(StorageGet(_, shared)) => shared,
+            InProgress::StorageExists(StorageExists(_, shared)) => shared,
             InProgress::ClosestDescendantMerkleValue(ClosestDescendantMerkleValue(_, shared)) => {
                 shared
             }
@@ -283,23 +287,6 @@ impl StorageGet {
         value: Option<(impl Iterator<Item = impl AsRef<[u8]>>, TrieEntryVersion)>,
     ) -> ChainInformationBuild {
         ChainInformationBuild::from_call_in_progress(self.0.inject_value(value), self.1)
-    }
-
-    /// See [`runtime_call::StorageGet::value_from_proof`].
-    pub fn value_from_proof<'a>(
-        &self,
-        proof: &'a trie::proof_decode::DecodedTrieProof<impl AsRef<[u8]>>,
-        trie_root: &[u8; 32],
-    ) -> Result<runtime_call::ValueFromProof<'a>, trie::proof_decode::IncompleteProofError> {
-        self.0.value_from_proof(proof, trie_root)
-    }
-
-    /// See [`runtime_call::StorageGet::inject_value_from_proof`].
-    pub fn inject_value_from_proof(
-        self,
-        value: runtime_call::ValueFromProof,
-    ) -> ChainInformationBuild {
-        ChainInformationBuild::from_call_in_progress(self.0.inject_value_from_proof(value), self.1)
     }
 
     /// Returns the runtime call currently being made.
@@ -345,6 +332,32 @@ impl ClosestDescendantMerkleValue {
             self.0.inject_merkle_value(merkle_value),
             self.1,
         )
+    }
+
+    /// Returns the runtime call currently being made.
+    pub fn call_in_progress(&self) -> RuntimeCall {
+        self.1.call_in_progress.unwrap()
+    }
+}
+
+/// Knowing whether a storage value exists is required in order to continue.
+#[must_use]
+pub struct StorageExists(runtime_call::StorageExists, ChainInformationBuildInner);
+
+impl StorageExists {
+    /// Returns the key whose existence must be passed to [`StorageExists::inject_exists`].
+    pub fn key(&self) -> impl AsRef<[u8]> {
+        self.0.key()
+    }
+
+    /// If `Some`, read from the given child trie. If `None`, read from the main trie.
+    pub fn child_trie(&self) -> Option<impl AsRef<[u8]>> {
+        self.0.child_trie()
+    }
+
+    /// Injects whether the storage value exists.
+    pub fn inject_exists(self, exists: bool) -> ChainInformationBuild {
+        ChainInformationBuild::from_call_in_progress(self.0.inject_exists(exists), self.1)
     }
 
     /// Returns the runtime call currently being made.
@@ -839,6 +852,11 @@ impl ChainInformationBuild {
                     break ChainInformationBuild::InProgress(InProgress::StorageGet(StorageGet(
                         call, inner,
                     )));
+                }
+                runtime_call::RuntimeCall::StorageExists(call) => {
+                    break ChainInformationBuild::InProgress(InProgress::StorageExists(
+                        StorageExists(call, inner),
+                    ));
                 }
                 runtime_call::RuntimeCall::NextKey(call) => {
                     break ChainInformationBuild::InProgress(InProgress::NextKey(NextKey(

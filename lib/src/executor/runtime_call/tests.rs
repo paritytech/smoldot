@@ -317,6 +317,18 @@ fn run_to_completion(
                     .map(|v| (iter::once(&v[..]), state_version));
                 execution = get.inject_value(value);
             }
+            RuntimeCall::StorageExists(req) => {
+                on_access(describe(
+                    req.child_trie().as_ref().map(|c| c.as_ref()),
+                    "existence of",
+                    hex::encode(req.key().as_ref()),
+                ));
+                let exists = storage.contains_key(&(
+                    req.child_trie().map(|c| c.as_ref().to_owned()),
+                    req.key().as_ref().to_owned(),
+                ));
+                execution = req.inject_exists(exists);
+            }
             RuntimeCall::NextKey(req) => {
                 on_access(describe(
                     req.child_trie().as_ref().map(|c| c.as_ref()),

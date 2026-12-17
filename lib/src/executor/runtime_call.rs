@@ -534,6 +534,8 @@ pub enum RuntimeCall {
     Finished(Result<Success, Error>),
     /// Loading a storage value is required in order to continue.
     StorageGet(StorageGet),
+    /// Knowing whether a storage value exists is required in order to continue.
+    StorageExists(StorageExists),
     /// Obtaining the Merkle value of the closest descendant of a trie node is required in order
     /// to continue.
     ClosestDescendantMerkleValue(ClosestDescendantMerkleValue),
@@ -559,6 +561,7 @@ impl RuntimeCall {
             RuntimeCall::Finished(Ok(inner)) => inner.virtual_machine.into_prototype(),
             RuntimeCall::Finished(Err(inner)) => inner.prototype,
             RuntimeCall::StorageGet(inner) => inner.inner.vm.into_prototype(),
+            RuntimeCall::StorageExists(inner) => inner.inner.vm.into_prototype(),
             RuntimeCall::ClosestDescendantMerkleValue(inner) => inner.inner.vm.into_prototype(),
             RuntimeCall::NextKey(inner) => inner.inner.vm.into_prototype(),
             RuntimeCall::SignatureVerification(inner) => inner.inner.vm.into_prototype(),
@@ -672,69 +675,6 @@ impl StorageGet {
         }
     }
 
-    /// Returns `true` if only the existence of the storage value is needed.
-    fn is_existence_check(&self) -> bool {
-        match (&self.inner.vm, self.inner.root_calculation.as_ref()) {
-            (host::HostVm::ExternalStorageGet(req), None) => req.is_existence_check(),
-            _ => false,
-        }
-    }
-
-    /// Finds in the given proof the value to pass to [`StorageGet::inject_value_from_proof`].
-    ///
-    /// `trie_root` must be the root of the trie the request reads from, as indicated by
-    /// [`StorageGet::child_trie`].
-    ///
-    /// If the runtime only needs to know whether the value exists, [`ValueFromProof::Exists`] is
-    /// returned in place of the actual value. This works even if the proof only contains the hash
-    /// of the value, which is what full nodes put in proofs for `ext_storage_exists_version_1`.
-    pub fn value_from_proof<'a>(
-        &self,
-        proof: &'a trie::proof_decode::DecodedTrieProof<impl AsRef<[u8]>>,
-        trie_root: &[u8; 32],
-    ) -> Result<ValueFromProof<'a>, trie::proof_decode::IncompleteProofError> {
-        let key = self.key();
-        if self.is_existence_check() {
-            return Ok(if proof.storage_value_exists(trie_root, key.as_ref())? {
-                ValueFromProof::Exists
-            } else {
-                ValueFromProof::Absent
-            });
-        }
-
-        Ok(match proof.storage_value(trie_root, key.as_ref())? {
-            Some((value, version)) => ValueFromProof::Value(value, version),
-            None => ValueFromProof::Absent,
-        })
-    }
-
-    /// Injects a value found with [`StorageGet::value_from_proof`].
-    ///
-    /// # Panic
-    ///
-    /// Panics if `value` is [`ValueFromProof::Exists`] but the runtime needs the value itself,
-    /// which can happen if `value` was found for a different request.
-    ///
-    pub fn inject_value_from_proof(mut self, value: ValueFromProof) -> RuntimeCall {
-        match value {
-            ValueFromProof::Value(value, version) => {
-                self.inject_value(Some((iter::once(value), version)))
-            }
-            ValueFromProof::Absent => self.inject_value(None::<(iter::Empty<&[u8]>, _)>),
-            ValueFromProof::Exists => {
-                match (self.inner.vm, self.inner.root_calculation.as_ref()) {
-                    (host::HostVm::ExternalStorageGet(req), None) if req.is_existence_check() => {
-                        self.inner.vm = req.resume(Some((&[], 0)));
-                    }
-                    _ => panic!(
-                        "ValueFromProof::Exists injected into a request that needs the value"
-                    ),
-                }
-                self.inner.run()
-            }
-        }
-    }
-
     /// Injects the corresponding storage value.
     pub fn inject_value(
         mut self,
@@ -786,16 +726,49 @@ impl StorageGet {
     }
 }
 
-/// Storage value found in a proof. See [`StorageGet::value_from_proof`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ValueFromProof<'a> {
-    /// The storage value.
-    Value(&'a [u8], TrieEntryVersion),
-    /// There is a storage value. Only returned if the runtime only needs to know whether the
-    /// value exists.
-    Exists,
-    /// There is no storage value.
-    Absent,
+/// Knowing whether a storage value exists is required in order to continue.
+///
+/// Contrary to [`StorageGet`], the value itself isn't needed. For this reason, this can be
+/// answered from a proof that only contains the hash of the value.
+#[must_use]
+pub struct StorageExists {
+    inner: Inner,
+}
+
+impl StorageExists {
+    /// Returns the key whose existence must be passed to [`StorageExists::inject_exists`].
+    pub fn key(&self) -> impl AsRef<[u8]> {
+        match &self.inner.vm {
+            host::HostVm::ExternalStorageGet(req) => req.key(),
+            // We only create a `StorageExists` from an `ExternalStorageGet`.
+            _ => unreachable!(),
+        }
+    }
+
+    /// If `Some`, read from the given child trie. If `None`, read from the main trie.
+    pub fn child_trie(&self) -> Option<impl AsRef<[u8]>> {
+        match &self.inner.vm {
+            host::HostVm::ExternalStorageGet(req) => req.child_trie(),
+            // We only create a `StorageExists` from an `ExternalStorageGet`.
+            _ => unreachable!(),
+        }
+    }
+
+    /// Injects whether the storage value exists.
+    ///
+    /// If [`StorageExists::child_trie`] returns `Some` but the child trie doesn't exist, then
+    /// `false` must be provided.
+    pub fn inject_exists(mut self, exists: bool) -> RuntimeCall {
+        match self.inner.vm {
+            host::HostVm::ExternalStorageGet(req) => {
+                self.inner.vm = req.resume(if exists { Some((&[], 0)) } else { None });
+            }
+            // We only create a `StorageExists` from an `ExternalStorageGet`.
+            _ => unreachable!(),
+        }
+
+        self.inner.run()
+    }
 }
 
 /// Fetching the key that follows a given one is required in order to continue.
@@ -1744,6 +1717,9 @@ impl Inner {
 
                     if let Some((value_in_diff, _)) = diff_search {
                         self.vm = req.resume_full_value(value_in_diff);
+                    } else if req.is_existence_check() {
+                        self.vm = req.into();
+                        return RuntimeCall::StorageExists(StorageExists { inner: self });
                     } else {
                         self.vm = req.into();
                         return RuntimeCall::StorageGet(StorageGet { inner: self });

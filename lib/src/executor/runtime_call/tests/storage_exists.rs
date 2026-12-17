@@ -16,13 +16,13 @@
 // along with this program.  If not, see <http://www.gnu.org/licenses/>.
 //! Tests for `ext_storage_exists_version_1` and `ext_default_child_storage_exists_version_1`.
 //!
-//! These host functions only need to know whether a value exists, which makes it possible to
-//! answer them with [`StorageGet::value_from_proof`] even if the proof only contains the hash of
-//! the value.
+//! These host functions only need to know whether a value exists. They are reported as
+//! [`RuntimeCall::StorageExists`], which makes it possible to answer them even if the proof only
+//! contains the hash of the value.
 
 use core::iter;
 
-use super::super::{Config, RuntimeCall, StorageGet, StorageProofSizeBehavior, run};
+use super::super::{Config, RuntimeCall, StorageProofSizeBehavior, run};
 use crate::{
     executor::{host, storage_diff},
     trie, util,
@@ -98,8 +98,8 @@ fn start(function_to_call: &str) -> RuntimeCall {
 /// Calls `function_to_call` of [`RUNTIME`]. Storage requests are answered as if `abc` had the
 /// value `value` in the main trie and in the child trie `xyz`.
 ///
-/// Returns the output of the call and, for each storage request, the value of
-/// [`StorageGet::is_existence_check`].
+/// Returns the output of the call and, for each storage request, `true` if it was a
+/// [`RuntimeCall::StorageExists`] and `false` if it was a [`RuntimeCall::StorageGet`].
 fn run_call(function_to_call: &str, value: Option<&[u8]>) -> (Vec<u8>, Vec<bool>) {
     let mut execution = start(function_to_call);
 
@@ -114,16 +114,20 @@ fn run_call(function_to_call: &str, value: Option<&[u8]>) -> (Vec<u8>, Vec<bool>
                 );
             }
             RuntimeCall::Finished(Err(err)) => panic!("{err:?}"),
-            RuntimeCall::StorageGet(req) => execution = answer(req, value, &mut existence_checks),
+            RuntimeCall::StorageGet(req) => {
+                assert_eq!(req.key().as_ref(), b"abc");
+                existence_checks.push(false);
+                execution =
+                    req.inject_value(value.map(|v| (iter::once(v), host::TrieEntryVersion::V1)));
+            }
+            RuntimeCall::StorageExists(req) => {
+                assert_eq!(req.key().as_ref(), b"abc");
+                existence_checks.push(true);
+                execution = req.inject_exists(value.is_some());
+            }
             _ => unreachable!(),
         }
     }
-}
-
-fn answer(req: StorageGet, value: Option<&[u8]>, existence_checks: &mut Vec<bool>) -> RuntimeCall {
-    assert_eq!(req.key().as_ref(), b"abc");
-    existence_checks.push(req.is_existence_check());
-    req.inject_value(value.map(|v| (iter::once(v), host::TrieEntryVersion::V1)))
 }
 
 #[test]
@@ -189,8 +193,7 @@ fn proof_with_hashed_value(key: &[u8], value_hash: &[u8; 32]) -> (Vec<u8>, [u8; 
     (proof, trie_root)
 }
 
-/// Runs `function_to_call` of [`RUNTIME`], answering storage requests with
-/// [`StorageGet::value_from_proof`] using the given proof.
+/// Runs `function_to_call` of [`RUNTIME`], answering storage requests using the given proof.
 fn run_call_with_proof(function_to_call: &str, proof: &[u8], trie_root: &[u8; 32]) -> Vec<u8> {
     let proof =
         trie::proof_decode::decode_and_verify_proof(trie::proof_decode::Config { proof }).unwrap();
@@ -202,8 +205,14 @@ fn run_call_with_proof(function_to_call: &str, proof: &[u8], trie_root: &[u8; 32
                 return success.virtual_machine.value().as_ref().to_vec();
             }
             RuntimeCall::StorageGet(req) => {
-                let value = req.value_from_proof(&proof, trie_root).unwrap();
-                execution = req.inject_value_from_proof(value);
+                let value = proof.storage_value(trie_root, req.key().as_ref()).unwrap();
+                execution = req.inject_value(value.map(|(v, vers)| (iter::once(v), vers)));
+            }
+            RuntimeCall::StorageExists(req) => {
+                let exists = proof
+                    .storage_value_exists(trie_root, req.key().as_ref())
+                    .unwrap();
+                execution = req.inject_exists(exists);
             }
             _ => unreachable!(),
         }
@@ -234,6 +243,6 @@ fn get_needs_value_not_only_hash() {
         let RuntimeCall::StorageGet(req) = start(function) else {
             panic!()
         };
-        assert!(req.value_from_proof(&proof, &trie_root).is_err());
+        assert!(proof.storage_value(&trie_root, req.key().as_ref()).is_err());
     }
 }

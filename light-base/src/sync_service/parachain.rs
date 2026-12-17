@@ -1699,6 +1699,29 @@ async fn request_storage_proof<TPlat: PlatformRef>(
     .map_err(|e| format!("Failed to decode storage proof: {e}"))
 }
 
+/// Returns the root of the main trie if `child_trie` is `None`, or else the root of the given
+/// child trie, or `None` if this child trie doesn't exist.
+fn trie_root_from_proof(
+    proof: &trie::proof_decode::DecodedTrieProof<Vec<u8>>,
+    state_root: &[u8; 32],
+    child_trie: Option<impl AsRef<[u8]>>,
+    function_name: &str,
+) -> Result<Option<[u8; 32]>, String> {
+    let Some(child_trie) = child_trie else {
+        return Ok(Some(*state_root));
+    };
+
+    let key = smoldot::trie::default_child_trie_root_key(child_trie.as_ref());
+    match proof.storage_value(state_root, &key) {
+        Ok(Some((value, _))) => match <&[u8; 32]>::try_from(value) {
+            Ok(hash) => Ok(Some(*hash)),
+            Err(_) => Err(format!("{function_name}: invalid child trie root")),
+        },
+        Ok(None) => Ok(None),
+        Err(_) => Err(format!("{function_name}: proof missing child trie root")),
+    }
+}
+
 /// Runs a single runtime call, serving storage reads from the given proof.
 /// Returns the call output and the VM prototype, which can be reused for subsequent calls.
 fn run_single_runtime_call(
@@ -1731,34 +1754,32 @@ fn run_single_runtime_call(
                 return Err(format!("{function_name} execution error: {}", err.detail));
             }
             executor::runtime_call::RuntimeCall::StorageGet(get) => {
-                let child_trie = get.child_trie().map(|c| c.as_ref().to_vec());
-                let trie_root = if let Some(child_trie) = &child_trie {
-                    let key = smoldot::trie::default_child_trie_root_key(child_trie);
-                    match proof.storage_value(state_root, &key) {
-                        Ok(Some((value, _))) => match <&[u8; 32]>::try_from(value) {
-                            Ok(hash) => Some(*hash),
-                            Err(_) => {
-                                return Err(format!("{function_name}: invalid child trie root"));
-                            }
-                        },
-                        Ok(None) => None,
-                        Err(_) => {
-                            return Err(format!("{function_name}: proof missing child trie root"));
-                        }
-                    }
-                } else {
-                    Some(*state_root)
-                };
+                let trie_root =
+                    trie_root_from_proof(proof, state_root, get.child_trie(), function_name)?;
 
                 let storage_value = if let Some(trie_root) = &trie_root {
-                    get.value_from_proof(proof, trie_root)
+                    proof.storage_value(trie_root, get.key().as_ref())
                 } else {
-                    Ok(executor::runtime_call::ValueFromProof::Absent)
+                    Ok(None)
                 };
                 let Ok(storage_value) = storage_value else {
                     return Err(format!("{function_name}: proof missing entry for key"));
                 };
-                call = get.inject_value_from_proof(storage_value);
+                call = get.inject_value(storage_value.map(|(val, vers)| (iter::once(val), vers)));
+            }
+            executor::runtime_call::RuntimeCall::StorageExists(get) => {
+                let trie_root =
+                    trie_root_from_proof(proof, state_root, get.child_trie(), function_name)?;
+
+                let exists = if let Some(trie_root) = &trie_root {
+                    proof.storage_value_exists(trie_root, get.key().as_ref())
+                } else {
+                    Ok(false)
+                };
+                let Ok(exists) = exists else {
+                    return Err(format!("{function_name}: proof missing entry for key"));
+                };
+                call = get.inject_exists(exists);
             }
             executor::runtime_call::RuntimeCall::ClosestDescendantMerkleValue(mv) => {
                 let merkle_value = proof.closest_descendant_merkle_value(state_root, mv.key());

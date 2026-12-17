@@ -172,6 +172,11 @@ impl ChainSpec {
                     chain_information_build =
                         get.inject_value(value.map(|v| (iter::once(v), state_version)));
                 }
+                build::ChainInformationBuild::InProgress(build::InProgress::StorageExists(get)) => {
+                    // TODO: child tries not supported
+                    let exists = genesis_storage.value(get.key().as_ref()).is_some();
+                    chain_information_build = get.inject_exists(exists);
+                }
                 build::ChainInformationBuild::InProgress(build::InProgress::NextKey(_nk)) => {
                     todo!() // TODO:
                 }
