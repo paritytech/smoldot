@@ -293,7 +293,9 @@ impl PrecommitRef<'_> {
         block_number_bytes: usize,
     ) -> Result<(PrecommitRef<'_>, &'_ [u8]), JustificationDecodeError> {
         match nom::Parser::parse(
-            &mut precommit::<nom::error::Error<&[u8]>>(block_number_bytes),
+            &mut nom::combinator::complete(precommit::<nom::error::Error<&[u8]>>(
+                block_number_bytes,
+            )),
             scale_encoded,
         ) {
             Ok((remainder, precommit)) => Ok((precommit, remainder)),
