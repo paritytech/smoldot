@@ -46,6 +46,7 @@ fn polkadot_blocks_0_to_2() {
             }),
             consensus: chain_information::ChainInformationConsensus::Babe {
                 slots_per_epoch: NonZero::<u64>::new(2400).unwrap(),
+                slot_duration: None,
                 finalized_block_epoch_information: None,
                 finalized_next_epoch_transition: Box::new(
                     chain_information::BabeEpochInformation {
@@ -259,6 +260,7 @@ fn kusama_blocks_0_to_2() {
             }),
             consensus: chain_information::ChainInformationConsensus::Babe {
                 slots_per_epoch: NonZero::<u64>::new(600).unwrap(),
+                slot_duration: None,
                 finalized_block_epoch_information: None,
                 finalized_next_epoch_transition: Box::new(
                     chain_information::BabeEpochInformation {

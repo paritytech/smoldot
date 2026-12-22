@@ -1,22 +1,44 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: "/"
+    directories: ["/", "/benchmarks", "/e2e-tests"]
     labels: []
     schedule:
-      interval: "daily"
-    open-pull-requests-limit: 4
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      # Crates assumed to follow semver, so minor bumps are safe to group.
+      cargo-known-good-semver:
+        patterns:
+          - "*serde*"
+          - "clap"
+          - "tokio"
+          - "anyhow"
+        update-types: ["minor", "patch"]
+      cargo-patch:
+        patterns: ["*"]
+        update-types: ["patch"]
+      cargo-security:
+        applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: "npm"
-    directory: "/wasm-node/javascript"
+    directories: ["/wasm-node/javascript", "/benchmarks/js"]
     labels: []
     schedule:
-      interval: "daily"
-    open-pull-requests-limit: 2
+      interval: "weekly"
+    groups:
+      npm:
+        patterns: ["*"]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
 
   - package-ecosystem: github-actions
     directory: "/"
     labels: []
     schedule:
-      interval: "daily"
-    open-pull-requests-limit: 2
+      interval: "weekly"
+    groups:
+      actions:
+        patterns: ["*"]

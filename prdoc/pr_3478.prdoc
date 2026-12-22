@@ -1,0 +1,35 @@
+changes:
+  - section: added
+    description: >-
+      Add raw WebTransport connections to the browser platform, with pinned server
+      certificates. A peer FIN ends reads after buffered data is consumed. A peer
+      `STOP_SENDING` ends writes and leaves reads open. On a peer `RESET_STREAM`, smoldot
+      fails both directions of that stream. These connections have no libp2p handshake or
+      framing. The light client does not dial them automatically, and Node.js and Deno do not
+      support them. The new `ClientOptions.forbidWebTransport` turns them off.
+  - section: added
+    description: >-
+      Add the `platform::StreamError` trait, which stream errors implement. Its
+      `remote_reset_code` method returns the application error code with which the remote
+      reset the stream, when the platform knows it, and defaults to `None`. For WebTransport,
+      it reports the peer's `RESET_STREAM` code when the browser provides one.
+  - section: changed
+    description: >-
+      `PlatformRef::connect_multistream` returns `MultiStreamConnection` with
+      `MultiStreamHandshakeInfo`, replacing `MultiStreamWebRtcConnection`. Only the WebRTC
+      variant carries a local certificate hash. Platform implementations must also handle the
+      new WebTransport variants of `MultiStreamAddress` and `ConnectionType`.
+  - section: changed
+    description: >-
+      `address_parse::multiaddr_to_address` returns multistream addresses as
+      `address_parse::WebRtcAddress`, which converts into `MultiStreamAddress` and exposes the
+      remote certificate hash, because a multiaddress never describes a WebTransport address.
+  - section: changed
+    description: >-
+      `PlatformRef::StreamErrorRef` must implement `platform::StreamError`. An empty `impl`
+      block is enough, and `light-base` already implements it for references and, with the
+      `std` feature, for `std::io::Error`.
+  - section: fixed
+    description: >-
+      Fix a possible stall in Wasm streams when a read leaves enough buffered bytes for the
+      next protocol step.

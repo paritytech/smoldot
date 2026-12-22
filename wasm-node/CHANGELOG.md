@@ -2,22 +2,39 @@
 
 ## Unreleased
 
-### Added
-
-- Add raw WebTransport connections to the browser platform, with pinned server certificates. A peer FIN ends reads after buffered data is consumed. A peer `STOP_SENDING` ends writes and leaves reads open. On a peer `RESET_STREAM`, smoldot fails both directions of that stream. These connections have no libp2p handshake or framing. The light client does not dial them automatically, and Node.js and Deno do not support them. The new `ClientOptions.forbidWebTransport` turns them off.
-- Add the `platform::StreamError` trait, which stream errors implement. Its `remote_reset_code` method returns the application error code with which the remote reset the stream, when the platform knows it, and defaults to `None`. For WebTransport, it reports the peer's `RESET_STREAM` code when the browser provides one.
-
-### Changed
-
-- `PlatformRef::connect_multistream` returns `MultiStreamConnection` with `MultiStreamHandshakeInfo`, replacing `MultiStreamWebRtcConnection`. Only the WebRTC variant carries a local certificate hash. Platform implementations must also handle the new WebTransport variants of `MultiStreamAddress` and `ConnectionType`.
-- `address_parse::multiaddr_to_address` returns multistream addresses as `address_parse::WebRtcAddress`, which converts into `MultiStreamAddress` and exposes the remote certificate hash, because a multiaddress never describes a WebTransport address.
-- `PlatformRef::StreamErrorRef` must implement `platform::StreamError`. An empty `impl` block is enough, and `light-base` already implements it for references and, with the `std` feature, for `std::io::Error`.
+## 3.10.1 - 2026-12-17
 
 ### Fixed
 
-- Fix a possible stall in Wasm streams when a read leaves enough buffered bytes for the next protocol step.
-- When a chain is added several times, the statement topic filter covers the subscriptions of all its handles. ([#3462](https://github.com/paritytech/smoldot/pull/3462); fixes [#3447](https://github.com/paritytech/smoldot/issues/3447))
+- Fix a panic when a transaction is validated against a block that was unpinned in the meantime. The validation is now retried against the current best block. ([#3436](https://github.com/paritytech/smoldot/pull/3436); fixes [#3390](https://github.com/paritytech/smoldot/issues/3390))
+- A subscribed statement topic is now covered by another replica while the peer picked for the topic is banned. The replica that took the topic over keeps it after the ban ends. ([#3477](https://github.com/paritytech/smoldot/pull/3477); fixes [#3470](https://github.com/paritytech/smoldot/issues/3470))
+- A statement subscriber that reads slowly no longer stalls the whole networking of the light client. Its statement subscriptions end with an error notification, and the peers send the matching statements again once it subscribes again. ([#3490](https://github.com/paritytech/smoldot/pull/3490); fixes [#3323](https://github.com/paritytech/smoldot/issues/3323))
+- Fix out-of-memory when decoding a Merkle proof that reuses the same node many times. ([#3517](https://github.com/paritytech/smoldot/pull/3517))
+- Fix a crash when decoding a statement protocol bloom filter with a very large length. ([#3517](https://github.com/paritytech/smoldot/pull/3517))
+- BABE blocks whose slot is more than 30 seconds in the future compared to the local clock are now rejected. Before, a single validator could make many blocks for future slots at once and take over the best block. ([#3528](https://github.com/paritytech/smoldot/pull/3528))
+- Fix a long CPU stall when decoding a Merkle proof with many invalid tries that share the same nodes. ([#3529](https://github.com/paritytech/smoldot/pull/3529))
+
+## 3.10.0 - 2026-12-08
+
+### Added
+
+- `sudo_unstable_metrics` now reports `statementsSubmittedTotal` (with outcome `sent` or `notSent`), `statementSubmitRecipientsTotal` and `statementsReceivedTotal`. ([#3493](https://github.com/paritytech/smoldot/pull/3493))
+
+### Changed
+
+- A submitted statement goes to the connected statement peers that are among the 20 closest known peers of one of its topics, instead of to every statement peer. Other statement peers are added when fewer than five take it. ([#3458](https://github.com/paritytech/smoldot/pull/3458); fixes [#3380](https://github.com/paritytech/smoldot/issues/3380))
+- The statement protocol now uses statement/3 first, then falls back to statement/2 and statement/1. Only peers on statement/3 are taken as replicas of a topic when picking the peers that receive a submitted statement. ([#3474](https://github.com/paritytech/smoldot/pull/3474))
+- A statement without topics is now rejected. Submitting one answers invalid with the reason noTopics, and one received from a peer reaches no subscription. Full nodes reject such statements since polkadot-sdk#13904. ([#3475](https://github.com/paritytech/smoldot/pull/3475))
+- Once a chain is synced, smoldot moves its gossip slots away from the chain spec bootnodes, one slot every 30 seconds, to other known peers. A freed bootnode can't take a slot of that chain again for 5 minutes. Before, the bootnodes kept the slots they got at start, so they reached their limit of light peers under load. ([#3480](https://github.com/paritytech/smoldot/pull/3480); fixes [#3471](https://github.com/paritytech/smoldot/issues/3471))
+- `lifecycle_unstable_followEvent` now reports a `peers` object with the number of peers for each notifications protocol (`blockAnnounces`, `transactions`, `grandpa`, `statement`) in place of `numPeers`. The old `numPeers` value is `peers.blockAnnounces`. ([#3493](https://github.com/paritytech/smoldot/pull/3493))
+
+### Fixed
+
 - `ext_storage_clear_prefix` now ignores a prefix that starts with `:child_storage:`, as Substrate does. Before, such a call deleted the root entry of a child trie from the main trie while the child trie kept its content. ([#3456](https://github.com/paritytech/smoldot/pull/3456))
+- A gossip peer that closes its statement substream, while keeping block announces open, is no longer counted as a statement peer, so submitted statements are not sent to it. ([#3461](https://github.com/paritytech/smoldot/pull/3461); fixes [#3460](https://github.com/paritytech/smoldot/issues/3460))
+- When a chain is added several times, the statement topic filter covers the subscriptions of all its handles. ([#3462](https://github.com/paritytech/smoldot/pull/3462); fixes [#3447](https://github.com/paritytech/smoldot/issues/3447))
+- A GrandPa commit counts only the pre-commits on its target or on a known descendant of it towards the 2/3 threshold. Before, votes on unknown blocks counted too. A commit without enough confirmed votes stays pending until more blocks are known. ([#3472](https://github.com/paritytech/smoldot/pull/3472))
+- Adding a chain with the statement store now works when an earlier `addChain` call added the same chain without it. The statement protocol used to stay off, so subscriptions received nothing and a submitted statement reached no peer. ([#3489](https://github.com/paritytech/smoldot/pull/3489); fixes [#3476](https://github.com/paritytech/smoldot/issues/3476))
 
 ## 3.9.0 - 2026-11-19
 

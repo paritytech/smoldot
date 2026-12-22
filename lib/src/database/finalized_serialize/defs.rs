@@ -70,6 +70,8 @@ pub(super) struct SerializedChainInformationV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     babe_slots_per_epoch: Option<NonZero<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    babe_slot_duration: Option<NonZero<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     babe_finalized_block_epoch_information: Option<SerializedBabeEpochInformationV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     babe_finalized_next_epoch_transition: Option<SerializedBabeEpochInformationV1>,
@@ -122,6 +124,15 @@ impl SerializedChainInformationV1 {
             } = &from.consensus
             {
                 Some(*slots_per_epoch)
+            } else {
+                None
+            },
+            babe_slot_duration: if let chain_information::ChainInformationConsensusRef::Babe {
+                slot_duration,
+                ..
+            } = &from.consensus
+            {
+                *slot_duration
             } else {
                 None
             },
@@ -193,10 +204,11 @@ impl SerializedChainInformationV1 {
             self.aura_finalized_authorities,
             self.aura_slot_duration,
             self.babe_slots_per_epoch,
+            self.babe_slot_duration,
             self.babe_finalized_block_epoch_information,
             self.babe_finalized_next_epoch_transition,
         ) {
-            (Some(aura_authorities), Some(slot_duration), None, None, None) => {
+            (Some(aura_authorities), Some(slot_duration), None, None, None, None) => {
                 chain_information::ChainInformationConsensus::Aura {
                     finalized_authorities_list: aura_authorities
                         .into_iter()
@@ -210,11 +222,13 @@ impl SerializedChainInformationV1 {
                 None,
                 None,
                 babe_slots_per_epoch,
+                babe_slot_duration,
                 babe_finalized_block_epoch_information,
                 babe_finalized_next_epoch_transition,
             ) => chain_information::ChainInformationConsensus::Babe {
                 slots_per_epoch: babe_slots_per_epoch
                     .ok_or(DeserializeError::MissingBabeInformation)?,
+                slot_duration: babe_slot_duration,
                 finalized_block_epoch_information: babe_finalized_block_epoch_information
                     .map(|i| Box::new(i.into())),
                 finalized_next_epoch_transition: Box::new(

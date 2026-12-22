@@ -17,8 +17,8 @@ ZOMBIENET_SDK_LARGE_RUNNER_FOR_NATIVE=parity-zombienet-native-large
 #  docker.io/paritypr/{polkadot-debug,polkadot-parachain-debug}:master-<sha8>
 #
 # Any master merge at or after polkadot-sdk#12870 (2026-08-28, WebRTC on by
-# default) qualifies. Current pin: polkadot-sdk#13826 (2026-11-13).
-POLKADOT_SDK_MASTER_SHA=c413aa5e
+# default) qualifies. Current pin: polkadot-sdk#13904 (2026-11-19).
+POLKADOT_SDK_MASTER_SHA=ded93ad1
 
 # Logging passed to the test process.
 RUST_LOG=info

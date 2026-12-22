@@ -384,6 +384,11 @@ pub enum StatementFlaw {
     DataOverAllowance,
     /// A well-formed proof whose signature covers different bytes.
     BadProof,
+    /// No topics, and no proof either.
+    ///
+    /// Carries two flaws for the same reason [`StatementFlaw::ExpiredAndUnsigned`] does: it pins
+    /// the topics check ahead of the proof check.
+    NoTopicsAndUnsigned,
 }
 
 /// Never-expiring statement expiry: the timestamp occupies the upper 32 bits.
@@ -452,15 +457,19 @@ fn build_statement(
         decryption_key: None,
         expiry,
         channel,
-        topics: vec![*topic],
+        topics: match flaw {
+            StatementFlaw::NoTopicsAndUnsigned => Vec::new(),
+            _ => vec![*topic],
+        },
         data: Some(data.to_vec()),
     };
     let unsigned_bytes = encode_statement(&unsigned).expect("valid statement");
 
     let proof = match flaw {
-        StatementFlaw::ExpiredAndUnsigned | StatementFlaw::NoProof | StatementFlaw::TooLarge => {
-            None
-        }
+        StatementFlaw::ExpiredAndUnsigned
+        | StatementFlaw::NoProof
+        | StatementFlaw::TooLarge
+        | StatementFlaw::NoTopicsAndUnsigned => None,
         // Signing unrelated bytes yields a structurally valid proof that fails verification.
         StatementFlaw::BadProof => Some(Proof::Ed25519 {
             signature: signing_key.sign(b"not this statement").to_bytes(),

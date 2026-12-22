@@ -1,4 +1,4 @@
-234
+235
 ABI
 ACK
 API
@@ -151,6 +151,7 @@ inherents
 instantiation
 intrinsics
 iteratively
+jsonrpsee
 keystore
 lexicographically
 libp2p

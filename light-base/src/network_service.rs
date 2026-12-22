@@ -80,11 +80,13 @@ use smoldot::{
         service,
     },
 };
+use strum::VariantArray as _;
 
 pub use codec::{AffinityFilter, CallProofRequestConfig, Role};
 use service::SendTopicAffinityError;
 pub use service::{
-    ChainId, EncodedMerkleProof, PeerId, QueueNotificationError, SendBitswapMessageError,
+    ChainId, EncodedMerkleProof, NotificationsProtocolKind, PeerId, QueueNotificationError,
+    SendBitswapMessageError,
 };
 
 mod tasks;
@@ -284,7 +286,6 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
             platform: config.platform.clone(),
             metrics: metrics.clone(),
             open_gossip_links: BTreeMap::new(),
-            chains_ever_gossip_connected: HashSet::with_capacity_and_hasher(4, Default::default()),
             v2_statement_peers: HashMap::with_capacity_and_hasher(4, Default::default()),
             current_affinity_filter: HashMap::with_capacity_and_hasher(4, Default::default()),
             events_pending_send: VecDeque::with_capacity(4),
@@ -294,9 +295,7 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
             bitswap_connected_peers: 0,
             bitswap_event_senders: either::Left(Vec::new()),
             pending_new_bitswap_subscriptions: Vec::new(),
-            statement_event_pending_send: None,
-            statement_event_senders: either::Left(Vec::new()),
-            pending_new_statement_subscriptions: Vec::new(),
+            statement_event_senders: Vec::new(),
             important_nodes: HashMap::with_capacity_and_hasher(16, Default::default()),
             main_messages_rx: Box::pin(main_messages_rx),
             messages_rx: stream::SelectAll::new(),
@@ -308,6 +307,7 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
             chains_by_next_discovery: BTreeMap::new(),
             secondary_reopens: BTreeMap::new(),
             next_peer_steering: None,
+            next_bootnode_rotation: Box::pin(config.platform.sleep(BOOTNODE_ROTATION_INTERVAL)),
         }));
 
         config.platform.spawn_task("network-service".into(), {
@@ -362,28 +362,13 @@ impl<TPlat: PlatformRef> NetworkService<TPlat> {
                     log_name: config.log_name,
                     block_number_bytes: config.block_number_bytes,
                     num_out_slots: config.num_out_slots,
+                    local_best_number: config.best_block.0,
                     num_references: NonZero::<usize>::new(1).unwrap(),
                     next_discovery_period: Duration::from_secs(2),
                     next_discovery_when: self.platform.now(),
                     metrics: config.metrics,
                     statement_peering: config.statement_protocol.map(|affinity_config| {
-                        let seed = || {
-                            let mut seed = [0; 32];
-                            self.platform.fill_random_bytes(&mut seed);
-                            seed
-                        };
-                        StatementPeering {
-                            topology: peers_topology::PeersTopology::new(peers_topology::Config {
-                                randomness_seed: seed(),
-                                replication_factor: STATEMENT_REPLICATION_FACTOR,
-                            }),
-                            steering: peer_steering::PeerSteering::new(peer_steering::Config {
-                                randomness_seed: seed(),
-                            }),
-                            affinity_config,
-                            affinities: HashMap::with_capacity_and_hasher(1, Default::default()),
-                            topics: Vec::new(),
-                        }
+                        new_statement_peering(&self.platform, affinity_config)
                     }),
                 },
             };
@@ -514,12 +499,16 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     ///
     /// Note that this function is `async`, but it should return very quickly.
     ///
-    /// The `Receiver` **must** be polled continuously. When the channel is full, the networking
-    /// connections will be back-pressured until the channel isn't full anymore.
+    /// The `Receiver` **must** be polled continuously. A statement notification that arrives
+    /// when the channel is full closes the channel: the `Receiver` yields the notifications that
+    /// it holds, then `None`.
     ///
-    /// The `Receiver` never yields `None` unless the [`NetworkService`] crashes or is destroyed.
-    /// If `None` is yielded and the [`NetworkService`] is still alive, you should call
-    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`.
+    /// When `None` is yielded and the [`NetworkService`] is still alive, call
+    /// [`NetworkServiceChain::subscribe_statements`] again to obtain a new `Receiver`. The
+    /// statements that arrived in between are missed. The peers send every statement that
+    /// matches the topic affinity again after a call to
+    /// [`NetworkServiceChain::update_topic_affinity`] with `replay`. A peer on the first version
+    /// of the statement protocol reads no topic affinity and sends nothing again.
     pub async fn subscribe_statements(&self) -> async_channel::Receiver<StatementEvent> {
         let (tx, rx) = async_channel::bounded(128);
 
@@ -858,6 +847,18 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
             .fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Turns on the statement protocol of the chain. Has no effect, and the configuration is
+    /// dropped, if the protocol is already on.
+    ///
+    /// Several users share the chain, and the one that started it may have left
+    /// [`ConfigChain::statement_protocol`] empty.
+    pub async fn enable_statement_protocol(&self, config: TopicAffinityConfig) {
+        self.messages_tx
+            .send(ToBackgroundChain::EnableStatementProtocol { config })
+            .await
+            .unwrap();
+    }
+
     /// Updates the topic affinity filter sent to the statement peers, and the topics that the
     /// statement links must cover.
     ///
@@ -866,11 +867,21 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
     ///
     /// The topics stay in the node: the peers close to them are picked among the known peers,
     /// and only the filter goes on the wire.
-    pub async fn update_topic_affinity(&self, subscriber: usize, affinity: TopicAffinity) {
+    ///
+    /// A peer answers a changed filter with the statements that the previous filter did not
+    /// match. With `replay`, the filter goes out twice, and a peer answers a repeated filter
+    /// with every statement that the filter matches.
+    pub async fn update_topic_affinity(
+        &self,
+        subscriber: usize,
+        affinity: TopicAffinity,
+        replay: bool,
+    ) {
         self.messages_tx
             .send(ToBackgroundChain::UpdateTopicAffinity {
                 subscriber,
                 affinity,
+                replay,
             })
             .await
             .unwrap();
@@ -933,6 +944,27 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
             .await
             .unwrap();
         rx.await.unwrap().into_iter()
+    }
+
+    /// Returns the number of peers of each notifications protocol.
+    pub async fn peer_counts(&self) -> PeerCounts {
+        let (tx, rx) = oneshot::channel();
+        self.messages_tx
+            .send(ToBackgroundChain::PeerCounts { result: tx })
+            .await
+            .unwrap();
+        rx.await.unwrap()
+    }
+}
+
+/// Number of peers with an open outbound substream, per notifications protocol. See
+/// [`NetworkServiceChain::peer_counts`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCounts([u32; NotificationsProtocolKind::VARIANTS.len()]);
+
+impl PeerCounts {
+    pub fn get(&self, protocol: NotificationsProtocolKind) -> u32 {
+        self.0[protocol as usize]
     }
 }
 
@@ -1183,9 +1215,13 @@ enum ToBackgroundChain {
         statement: Vec<u8>,
         result: oneshot::Sender<BroadcastStatementResult>,
     },
+    EnableStatementProtocol {
+        config: TopicAffinityConfig,
+    },
     UpdateTopicAffinity {
         subscriber: usize,
         affinity: TopicAffinity,
+        replay: bool,
     },
     Discover {
         list: vec::IntoIter<(PeerId, vec::IntoIter<Multiaddr>)>,
@@ -1196,6 +1232,9 @@ enum ToBackgroundChain {
     },
     PeersList {
         result: oneshot::Sender<Vec<PeerId>>,
+    },
+    PeerCounts {
+        result: oneshot::Sender<PeerCounts>,
     },
 }
 
@@ -1252,10 +1291,6 @@ struct BackgroundTask<TPlat: PlatformRef> {
     // TODO: using this data structure unfortunately means that PeerIds are cloned a lot, maybe some user data in ChainNetwork is better? not sure
     open_gossip_links: BTreeMap<(ChainId, PeerId), OpenGossipLinkState>,
 
-    /// Chains for which a gossip link has been opened at least once. Used to prefer bootnodes for
-    /// out slots only until the chain first connects.
-    chains_ever_gossip_connected: HashSet<ChainId, fnv::FnvBuildHasher>,
-
     /// Connected peers using statement protocol V2 or V3, per chain.
     v2_statement_peers: HashMap<ChainId, HashSet<PeerId, fnv::FnvBuildHasher>, fnv::FnvBuildHasher>,
 
@@ -1263,7 +1298,9 @@ struct BackgroundTask<TPlat: PlatformRef> {
     current_affinity_filter: HashMap<ChainId, AffinityFilter, fnv::FnvBuildHasher>,
 
     /// Important nodes per chain (in practice the bootnodes; see [`NetworkServiceChain::discover`]).
-    /// They get extra logging, and slot preference until the chain first connects.
+    /// They get extra logging and are never purged from the address book. They are preferred for
+    /// out slots while the chain has no open link and avoided otherwise, and their slots are
+    /// freed by the rotation once the chain is synced.
     // TODO: should also detect whenever we fail to open a block announces substream with any of these peers
     important_nodes: HashMap<ChainId, HashSet<PeerId, fnv::FnvBuildHasher>, fnv::FnvBuildHasher>,
 
@@ -1316,23 +1353,8 @@ struct BackgroundTask<TPlat: PlatformRef> {
     /// these senders.
     pending_new_bitswap_subscriptions: Vec<async_channel::Sender<BitswapEvent>>,
 
-    /// Statement event about to be sent on the senders of
-    /// [`BackgroundTask::statement_event_senders`].
-    statement_event_pending_send: Option<(ChainId, StatementEvent)>,
-
-    /// Sending statement events through the public API.
-    ///
-    /// Contains either senders, or a `Future` that is currently sending an event and will yield
-    /// the senders back once it is finished.
-    statement_event_senders: either::Either<
-        Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
-        Pin<Box<dyn Future<Output = Vec<(ChainId, async_channel::Sender<StatementEvent>)>> + Send>>,
-    >,
-
-    /// Whenever [`NetworkServiceChain::subscribe_statements`] is called, the new sender is added to
-    /// this list. Once [`BackgroundTask::statement_event_senders`] is ready, we properly initialize
-    /// these senders.
-    pending_new_statement_subscriptions: Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
+    /// Sending statement events through the public API. See [`dispatch_statement_event`].
+    statement_event_senders: Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
 
     main_messages_rx: Pin<Box<async_channel::Receiver<ToBackground<TPlat>>>>,
 
@@ -1380,7 +1402,26 @@ struct BackgroundTask<TPlat: PlatformRef> {
     /// Delay until the next refresh of the statement links of every chain. `None` while no
     /// chain has topics to cover or links left to close.
     next_peer_steering: Option<Pin<Box<TPlat::Delay>>>,
+
+    /// Delay until the next round of moving out-slots away from the bootnodes.
+    next_bootnode_rotation: Pin<Box<TPlat::Delay>>,
 }
+
+/// Number of peers per chain kept in the address book, on top of the important nodes (the
+/// bootnodes). When a new peer is inserted past the limit, a peer without a slot is purged to make
+/// room. Important nodes are never purged, and don't take room from the discovered peers.
+const MAX_PEERS_PER_CHAIN: usize = 30;
+
+/// Interval between two rounds of moving out-slots away from the bootnodes. Each round frees at
+/// most one bootnode slot per chain.
+const BOOTNODE_ROTATION_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The rotation only runs on a chain whose local best block is at most this many blocks behind
+/// the best block reported by its peers.
+const BOOTNODE_ROTATION_SYNC_MARGIN: u64 = 4;
+
+/// How long a bootnode freed by the rotation can't get the slot back on that chain.
+const BOOTNODE_ROTATION_BAN: Duration = Duration::from_secs(300);
 
 /// Interval between two refreshes of the statement links.
 const PEER_STEERING_INTERVAL: Duration = Duration::from_secs(5);
@@ -1411,6 +1452,29 @@ struct StatementPeering<TInstant> {
     topics: Vec<[u8; 32]>,
 }
 
+fn new_statement_peering<TPlat: PlatformRef>(
+    platform: &TPlat,
+    affinity_config: TopicAffinityConfig,
+) -> StatementPeering<TPlat::Instant> {
+    let seed = || {
+        let mut seed = [0; 32];
+        platform.fill_random_bytes(&mut seed);
+        seed
+    };
+    StatementPeering {
+        topology: peers_topology::PeersTopology::new(peers_topology::Config {
+            randomness_seed: seed(),
+            replication_factor: STATEMENT_REPLICATION_FACTOR,
+        }),
+        steering: peer_steering::PeerSteering::new(peer_steering::Config {
+            randomness_seed: seed(),
+        }),
+        affinity_config,
+        affinities: HashMap::with_capacity_and_hasher(1, Default::default()),
+        topics: Vec::new(),
+    }
+}
+
 struct Chain<TPlat: PlatformRef> {
     log_name: String,
 
@@ -1423,6 +1487,10 @@ struct Chain<TPlat: PlatformRef> {
 
     /// See [`ConfigChain::num_out_slots`].
     num_out_slots: usize,
+
+    /// Number of the local best block, as last reported with
+    /// [`NetworkServiceChain::set_local_best_block`].
+    local_best_number: u64,
 
     /// See [`ConfigChain::metrics`].
     metrics: Arc<metrics::ChainMetrics>,
@@ -1475,13 +1543,13 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
             },
             EventSendersReady,
             BitswapEventSendersReady,
-            StatementEventSendersReady,
             StartDiscovery(ChainId),
             ReopenSecondaries {
                 chain_id: ChainId,
                 peer_id: PeerId,
             },
             PeerSteering,
+            BootnodeRotation,
         }
 
         let wake_up_reason = {
@@ -1511,10 +1579,8 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
             let service_event = async {
                 if let Some(event) = (task.events_pending_send.is_empty()
                     && task.bitswap_event_pending_send.is_none()
-                    && task.statement_event_pending_send.is_none()
                     && task.pending_new_subscriptions.is_empty()
-                    && task.pending_new_bitswap_subscriptions.is_empty()
-                    && task.pending_new_statement_subscriptions.is_empty())
+                    && task.pending_new_bitswap_subscriptions.is_empty())
                 .then(|| task.network.next_event())
                 .flatten()
                 {
@@ -1571,25 +1637,28 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
 
                             let now = task.platform.now();
 
-                            // Until the chain first connects, prefer slots for important nodes
-                            // (the bootnodes); otherwise use the general pool.
-                            if !task.chains_ever_gossip_connected.contains(&chain_id) {
-                                if let basic_peering_strategy::AssignablePeer::Assignable(peer_id) =
-                                    task.peering_strategy.pick_assignable_peer_filtered(
-                                        &chain_id,
-                                        &now,
-                                        |peer_id| {
-                                            task.important_nodes
-                                                .get(&chain_id)
-                                                .map_or(false, |nodes| nodes.contains(peer_id))
-                                        },
-                                    )
-                                {
-                                    break 'search WakeUpReason::CanAssignSlot(
-                                        peer_id.clone(),
-                                        chain_id,
-                                    );
-                                }
+                            // While the chain has no open link, prefer slots for important nodes
+                            // (the bootnodes); otherwise, prefer the other nodes so that light
+                            // clients don't all stay on the bootnodes. Fall back to the general
+                            // pool in both cases.
+                            let want_important =
+                                !task.open_gossip_links.keys().any(|(c, _)| *c == chain_id);
+                            if let basic_peering_strategy::AssignablePeer::Assignable(peer_id) =
+                                task.peering_strategy.pick_assignable_peer_filtered(
+                                    &chain_id,
+                                    &now,
+                                    |peer_id| {
+                                        task.important_nodes
+                                            .get(&chain_id)
+                                            .map_or(false, |nodes| nodes.contains(peer_id))
+                                            == want_important
+                                    },
+                                )
+                            {
+                                break 'search WakeUpReason::CanAssignSlot(
+                                    peer_id.clone(),
+                                    chain_id,
+                                );
                             }
 
                             match task.peering_strategy.pick_assignable_peer(&chain_id, &now) {
@@ -1679,21 +1748,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     future::pending().await
                 }
             };
-            let finished_sending_statement_event = async {
-                if let either::Right(statement_event_sending_future) =
-                    &mut task.statement_event_senders
-                {
-                    let statement_event_senders = statement_event_sending_future.await;
-                    task.statement_event_senders = either::Left(statement_event_senders);
-                    WakeUpReason::StatementEventSendersReady
-                } else if task.statement_event_pending_send.is_some()
-                    || !task.pending_new_statement_subscriptions.is_empty()
-                {
-                    WakeUpReason::StatementEventSendersReady
-                } else {
-                    future::pending().await
-                }
-            };
             let start_discovery = async {
                 let Some(mut next_discovery) = task.chains_by_next_discovery.first_entry() else {
                     future::pending().await
@@ -1709,6 +1763,10 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 next_reopen.get_mut().await;
                 let ((_, chain_id, peer_id), _) = next_reopen.remove_entry();
                 WakeUpReason::ReopenSecondaries { chain_id, peer_id }
+            };
+            let bootnode_rotation = async {
+                task.next_bootnode_rotation.as_mut().await;
+                WakeUpReason::BootnodeRotation
             };
             let peer_steering = async {
                 let Some(delay) = task.next_peer_steering.as_mut() else {
@@ -1726,10 +1784,10 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 .or(next_recent_connection_restore)
                 .or(finished_sending_event)
                 .or(finished_sending_bitswap_event)
-                .or(finished_sending_statement_event)
                 .or(start_discovery)
                 .or(reopen_secondaries)
                 .or(peer_steering)
+                .or(bootnode_rotation)
                 .await
         };
 
@@ -1871,36 +1929,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     bitswap_event_senders.append(&mut task.pending_new_bitswap_subscriptions);
                 }
             }
-            WakeUpReason::StatementEventSendersReady => {
-                // We made sure that the senders were ready before generating an event.
-                let either::Left(statement_event_senders) = &mut task.statement_event_senders
-                else {
-                    unreachable!()
-                };
-
-                if let Some((event_to_dispatch_chain_id, event_to_dispatch)) =
-                    task.statement_event_pending_send.take()
-                {
-                    let mut statement_event_senders = mem::take(statement_event_senders);
-                    task.statement_event_senders = either::Right(Box::pin(async move {
-                        // Elements in `statement_event_senders` are removed one by one and
-                        // inserted back if the channel is still open.
-                        for index in (0..statement_event_senders.len()).rev() {
-                            let (event_sender_chain_id, event_sender) =
-                                statement_event_senders.swap_remove(index);
-                            if event_sender_chain_id == event_to_dispatch_chain_id {
-                                if event_sender.send(event_to_dispatch.clone()).await.is_err() {
-                                    continue;
-                                }
-                            }
-                            statement_event_senders.push((event_sender_chain_id, event_sender));
-                        }
-                        statement_event_senders
-                    }));
-                } else if !task.pending_new_statement_subscriptions.is_empty() {
-                    statement_event_senders.append(&mut task.pending_new_statement_subscriptions);
-                }
-            }
             WakeUpReason::MessageFromConnection {
                 connection_id,
                 message,
@@ -1961,7 +1989,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 task.v2_statement_peers.remove(&chain_id);
                 task.current_affinity_filter.remove(&chain_id);
                 task.important_nodes.remove(&chain_id);
-                task.chains_ever_gossip_connected.remove(&chain_id);
                 task.network.remove_chain(chain_id).unwrap();
                 task.peering_strategy.remove_chain_peers(&chain_id);
             }
@@ -1978,8 +2005,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 chain_id,
                 ToBackgroundChain::SubscribeStatements { sender },
             ) => {
-                task.pending_new_statement_subscriptions
-                    .push((chain_id, sender));
+                task.statement_event_senders.push((chain_id, sender));
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -2022,40 +2048,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     );
                 }
 
-                if task.network.gossip_is_connected(
-                    chain_id,
-                    &peer_id,
-                    service::GossipKind::ConsensusTransactions,
-                ) {
-                    let _closed_result = task.network.gossip_close(
-                        chain_id,
-                        &peer_id,
-                        service::GossipKind::ConsensusTransactions,
-                    );
-                    debug_assert!(_closed_result.is_ok());
-
-                    log!(
-                        &task.platform,
-                        Debug,
-                        "network",
-                        "gossip-closed",
-                        chain = &task.network[chain_id].log_name,
-                        peer_id,
-                    );
-
-                    let _was_in = task.open_gossip_links.remove(&(chain_id, peer_id.clone()));
-                    debug_assert!(_was_in.is_some());
-                    task.network[chain_id].metrics.gossip_peers_connected.dec();
-
-                    // Unlike the network-event handlers below, this message handler can run
-                    // while another event is already queued, hence the push to a queue.
-                    task.events_pending_send.push_back((
-                        chain_id,
-                        Event::Disconnected {
-                            peer_id: peer_id.clone(),
-                        },
-                    ));
-                }
+                close_block_announces_link(&mut task, chain_id, &peer_id);
 
                 // A statement link survives the closing of the block announces link, so it
                 // needs a close of its own.
@@ -2368,6 +2361,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
             ) => {
                 task.network
                     .set_chain_local_best_block(chain_id, best_hash, best_number);
+                task.network[chain_id].local_best_number = best_number;
             }
             WakeUpReason::MessageForChain(
                 chain_id,
@@ -2539,6 +2533,16 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     total: all_peers.len(),
                 };
 
+                let metrics = &task.network[chain_id].metrics;
+                if broadcast.sent == 0 {
+                    metrics.statements_submit_not_sent.inc();
+                } else {
+                    metrics.statements_submitted.inc();
+                    metrics
+                        .statements_submit_recipients
+                        .add(u64::try_from(broadcast.sent).unwrap_or(u64::MAX));
+                }
+
                 log!(
                     &task.platform,
                     Debug,
@@ -2554,9 +2558,20 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
             }
             WakeUpReason::MessageForChain(
                 chain_id,
+                ToBackgroundChain::EnableStatementProtocol { config },
+            ) => {
+                if task.network[chain_id].statement_peering.is_none() {
+                    task.network[chain_id].statement_peering =
+                        Some(new_statement_peering(&task.platform, config));
+                    task.network.enable_statement_protocol(chain_id);
+                }
+            }
+            WakeUpReason::MessageForChain(
+                chain_id,
                 ToBackgroundChain::UpdateTopicAffinity {
                     subscriber,
                     affinity,
+                    replay,
                 },
             ) => {
                 let Some(peering) = &mut task.network[chain_id].statement_peering else {
@@ -2581,10 +2596,15 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
                     let mut to_remove = Vec::new();
                     for peer_id in peers.iter() {
+                        let mut result =
+                            task.network.send_topic_affinity(peer_id, chain_id, &filter);
+                        if replay && result.is_ok() {
+                            result = task.network.send_topic_affinity(peer_id, chain_id, &filter);
+                        }
                         if let Err(
                             SendTopicAffinityError::NoConnection
                             | SendTopicAffinityError::ProtocolV1,
-                        ) = task.network.send_topic_affinity(peer_id, chain_id, &filter)
+                        ) = result
                         {
                             to_remove.push(peer_id.clone());
                         }
@@ -2611,8 +2631,12 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
 
                     // Note that we must call this function before `insert_address`, as documented
                     // in `basic_peering_strategy`.
-                    task.peering_strategy
-                        .insert_chain_peer(chain_id, peer_id.clone(), 30); // TODO: constant
+                    task.peering_strategy.insert_chain_peer_filtered(
+                        chain_id,
+                        peer_id.clone(),
+                        address_book_limit(&task.important_nodes, chain_id),
+                        |p| !is_important_node(&task.important_nodes, chain_id, p),
+                    );
 
                     for addr in addrs {
                         let _ =
@@ -2652,6 +2676,12 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                         .collect(),
                 );
             }
+            WakeUpReason::MessageForChain(chain_id, ToBackgroundChain::PeerCounts { result }) => {
+                let _ = result.send(PeerCounts(core::array::from_fn(|index| {
+                    let protocol = NotificationsProtocolKind::VARIANTS[index];
+                    u32::try_from(task.network.num_peers(chain_id, protocol)).unwrap_or(u32::MAX)
+                })));
+            }
             WakeUpReason::ReopenSecondaries { chain_id, peer_id } => {
                 // Refused if the link is gone meanwhile.
                 let outcome = task.network.gossip_reopen_secondaries(chain_id, &peer_id);
@@ -2664,6 +2694,76 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     peer_id,
                     ?outcome,
                 );
+            }
+            WakeUpReason::BootnodeRotation => {
+                task.next_bootnode_rotation =
+                    Box::pin(task.platform.sleep(BOOTNODE_ROTATION_INTERVAL));
+
+                for chain_id in task.network.chains().collect::<Vec<_>>() {
+                    // Proceed only if chain is synced
+                    if !is_near_peers_best(
+                        task.network[chain_id].local_best_number,
+                        task.open_gossip_links
+                            .iter()
+                            .filter(|((c, _), _)| *c == chain_id)
+                            .map(|(_, link)| link.best_block_number),
+                    ) {
+                        continue;
+                    }
+                    // Proceed only if the chain has some bootnodes
+                    let Some(important) = task.important_nodes.get(&chain_id) else {
+                        continue;
+                    };
+
+                    let Some(peer_id) = pick_bootnode_to_rotate(
+                        task.network.gossip_desired_iter(
+                            chain_id,
+                            service::GossipKind::ConsensusTransactions,
+                        ),
+                        |p| important.contains(p),
+                        |p| task.open_gossip_links.contains_key(&(chain_id, p.clone())),
+                    )
+                    .cloned() else {
+                        continue;
+                    };
+
+                    let now = task.platform.now();
+                    // Make sure a non-bootnode peer exists before releasing a slot.
+                    let not_bootnode = |p: &PeerId| !important.contains(p);
+                    if !matches!(
+                        task.peering_strategy.pick_assignable_peer_filtered(
+                            &chain_id,
+                            &now,
+                            not_bootnode
+                        ),
+                        basic_peering_strategy::AssignablePeer::Assignable(_)
+                    ) {
+                        continue;
+                    }
+
+                    task.peering_strategy.unassign_slot_and_ban(
+                        &chain_id,
+                        &peer_id,
+                        now + BOOTNODE_ROTATION_BAN,
+                    );
+                    log!(
+                        &task.platform,
+                        Debug,
+                        "network",
+                        "slot-unassigned",
+                        chain = &task.network[chain_id].log_name,
+                        peer_id,
+                        ban_duration = ?BOOTNODE_ROTATION_BAN,
+                        reason = "bootnode-rotation"
+                    );
+                    task.network.gossip_remove_desired(
+                        chain_id,
+                        &peer_id,
+                        service::GossipKind::ConsensusTransactions,
+                    );
+                    close_block_announces_link(&mut task, chain_id, &peer_id);
+                    forget_following_statement_substream(&mut task, chain_id, &peer_id);
+                }
             }
             WakeUpReason::StartDiscovery(chain_id) => {
                 // Re-insert the chain in `chains_by_next_discovery`.
@@ -3000,8 +3100,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 debug_assert!(_prev_value.is_none());
                 task.network[chain_id].metrics.gossip_peers_connected.inc();
 
-                task.chains_ever_gossip_connected.insert(chain_id);
-
                 debug_assert!(task.events_pending_send.is_empty());
                 task.events_pending_send.push_back((
                     chain_id,
@@ -3120,27 +3218,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     );
                 }
 
-                // The statement substream closes with the block announces substream, unless
-                // the peer has a statement link of its own.
-                if !task.network.gossip_is_connected(
-                    chain_id,
-                    &peer_id,
-                    service::GossipKind::Statement,
-                ) && !task
-                    .network
-                    .gossip_desired_iter(chain_id, service::GossipKind::Statement)
-                    .any(|p| *p == peer_id)
-                {
-                    if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
-                        peers.remove(&peer_id);
-                    }
-                    if let Some(peering) = &mut task.network[chain_id].statement_peering {
-                        peering
-                            .topology
-                            .on_substream_closed(peer_id.clone(), &task.platform.now());
-                        peering.steering.on_substream_closed(&peer_id);
-                    }
-                }
+                forget_following_statement_substream(&mut task, chain_id, &peer_id);
 
                 debug_assert!(task.events_pending_send.is_empty());
                 task.events_pending_send
@@ -3165,25 +3243,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 // the peer stays unreachable for statements until a reopen succeeds. A peer
                 // desired under the statement kind has a statement link of its own, which has
                 // its own events and might still be opening.
-                if !task.network.gossip_is_connected(
-                    chain_id,
-                    &peer_id,
-                    service::GossipKind::Statement,
-                ) && !task
-                    .network
-                    .gossip_desired_iter(chain_id, service::GossipKind::Statement)
-                    .any(|p| *p == peer_id)
-                {
-                    if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
-                        peers.remove(&peer_id);
-                    }
-                    if let Some(peering) = &mut task.network[chain_id].statement_peering {
-                        peering
-                            .topology
-                            .on_substream_closed(peer_id.clone(), &task.platform.now());
-                        peering.steering.on_substream_closed(&peer_id);
-                    }
-                }
+                forget_following_statement_substream(&mut task, chain_id, &peer_id);
 
                 // Reopen at once the first time, as polkadot-sdk reserves the peer for these
                 // protocols slightly after block announces open. Afterwards, retry at a short
@@ -3584,9 +3644,12 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     if !valid_addrs.is_empty() {
                         // Note that we must call this function before `insert_address`,
                         // as documented in `basic_peering_strategy`.
-                        let insert_outcome =
-                            task.peering_strategy
-                                .insert_chain_peer(chain_id, peer_id.clone(), 30); // TODO: constant
+                        let insert_outcome = task.peering_strategy.insert_chain_peer_filtered(
+                            chain_id,
+                            peer_id.clone(),
+                            address_book_limit(&task.important_nodes, chain_id),
+                            |p| !is_important_node(&task.important_nodes, chain_id, p),
+                        );
 
                         if let basic_peering_strategy::InsertChainPeerResult::Inserted {
                             peer_removed,
@@ -3720,12 +3783,18 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
 
                 // Statement links also appear among the opened undesired links and must
                 // not use up the inbound block announces slots.
-                if task
-                    .network
-                    .opened_gossip_undesired_by_chain(chain_id)
-                    .filter(|(_, kind)| *kind == service::GossipKind::ConsensusTransactions)
-                    .count()
-                    < 4
+                // A peer banned from the out slots, for example a bootnode freed by the
+                // rotation, can't come back through an inbound link.
+                let banned =
+                    task.peering_strategy
+                        .is_banned(&chain_id, &peer_id, &task.platform.now());
+                if !banned
+                    && task
+                        .network
+                        .opened_gossip_undesired_by_chain(chain_id)
+                        .filter(|(_, kind)| *kind == service::GossipKind::ConsensusTransactions)
+                        .count()
+                        < 4
                 {
                     log!(
                         &task.platform,
@@ -3751,7 +3820,11 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                         "gossip-in-request",
                         chain = &task.network[chain_id].log_name,
                         peer_id,
-                        outcome = "rejected",
+                        outcome = if banned {
+                            "rejected-banned"
+                        } else {
+                            "rejected"
+                        },
                     );
                     task.network
                         .gossip_close(
@@ -3863,19 +3936,33 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                 peer_id,
                 statements,
             }) => {
-                debug_assert!(task.statement_event_pending_send.is_none());
-
                 if statements.is_empty() {
                     continue;
                 }
 
-                task.statement_event_pending_send = Some((
+                task.network[chain_id]
+                    .metrics
+                    .statements_received
+                    .add(u64::try_from(statements.len()).unwrap_or(u64::MAX));
+
+                let num_full_subscribers = dispatch_statement_event(
+                    &mut task.statement_event_senders,
                     chain_id,
                     StatementEvent::StatementsNotification {
                         peer_id,
                         statements,
                     },
-                ));
+                );
+                if num_full_subscribers != 0 {
+                    log!(
+                        &task.platform,
+                        Debug,
+                        "network",
+                        "statement-subscribers-closed",
+                        chain = &task.network[chain_id].log_name,
+                        num_full_subscribers,
+                    );
+                }
             }
             WakeUpReason::NetworkEvent(service::Event::StatementProtocolConnected {
                 peer_id,
@@ -4045,10 +4132,16 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     }
                     peering.topology.evict(&now);
 
-                    let cover = peering.topology.peers_for_topics(&peering.topics);
+                    let has_topics = !peering.topics.is_empty();
+                    let cover = peering.topology.peers_for_topics(
+                        &peering.topics,
+                        |peer| peering.steering.is_banned(peer, &now),
+                        |peer| peering.steering.is_covering(peer),
+                    );
                     peering.steering.update_peers_needing_connections(
                         cover,
                         peering.topology.statement_peers(),
+                        has_topics,
                         &now,
                     );
                     let release = peering.steering.peers_to_release();
@@ -4065,7 +4158,6 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                             (peer_id, addresses)
                         })
                         .collect::<Vec<_>>();
-                    let has_topics = !peering.topics.is_empty();
 
                     let mut closed = Vec::new();
                     for peer_id in release {
@@ -4119,11 +4211,12 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                             // must call this function before `insert_address`, as documented
                             // in `basic_peering_strategy`.
                             if !addresses.is_empty() {
-                                task.peering_strategy.insert_chain_peer(
+                                task.peering_strategy.insert_chain_peer_filtered(
                                     chain_id,
                                     peer_id.clone(),
-                                    30,
-                                ); // TODO: constant
+                                    address_book_limit(&task.important_nodes, chain_id),
+                                    |p| !is_important_node(&task.important_nodes, chain_id, p),
+                                );
                                 for address in addresses {
                                     let _ =
                                         task.peering_strategy.insert_address(&peer_id, address, 10); // TODO: constant
@@ -4518,11 +4611,162 @@ fn pop_p2p_if_matches(
     }
 }
 
+/// Sends a statement event to the subscribers of the chain, and returns the number of
+/// subscribers whose channel is full.
+///
+/// A subscriber with a full or closed channel is removed. Waiting for a full channel would
+/// stall the events of every other protocol, and its closing tells the subscriber that it
+/// missed statements, see [`NetworkServiceChain::subscribe_statements`].
+fn dispatch_statement_event(
+    senders: &mut Vec<(ChainId, async_channel::Sender<StatementEvent>)>,
+    chain_id: ChainId,
+    event: StatementEvent,
+) -> usize {
+    let mut num_full_subscribers = 0;
+    senders.retain(|(sender_chain_id, sender)| {
+        if *sender_chain_id != chain_id {
+            return true;
+        }
+        match sender.try_send(event.clone()) {
+            Ok(()) => true,
+            Err(async_channel::TrySendError::Full(_)) => {
+                num_full_subscribers += 1;
+                false
+            }
+            Err(async_channel::TrySendError::Closed(_)) => false,
+        }
+    });
+    num_full_subscribers
+}
+
+/// Closes the block announces link with the given peer, if it is open, and reports the
+/// disconnection to the subscribers.
+fn close_block_announces_link<TPlat: PlatformRef>(
+    task: &mut BackgroundTask<TPlat>,
+    chain_id: ChainId,
+    peer_id: &PeerId,
+) {
+    if !task.network.gossip_is_connected(
+        chain_id,
+        peer_id,
+        service::GossipKind::ConsensusTransactions,
+    ) {
+        return;
+    }
+
+    let _closed_result = task.network.gossip_close(
+        chain_id,
+        peer_id,
+        service::GossipKind::ConsensusTransactions,
+    );
+    debug_assert!(_closed_result.is_ok());
+
+    log!(
+        &task.platform,
+        Debug,
+        "network",
+        "gossip-closed",
+        chain = &task.network[chain_id].log_name,
+        peer_id,
+    );
+
+    let _was_in = task.open_gossip_links.remove(&(chain_id, peer_id.clone()));
+    debug_assert!(_was_in.is_some());
+    task.network[chain_id].metrics.gossip_peers_connected.dec();
+
+    // This can run while another event is already queued, hence the push to a queue.
+    task.events_pending_send.push_back((
+        chain_id,
+        Event::Disconnected {
+            peer_id: peer_id.clone(),
+        },
+    ));
+}
+
+/// Returns the maximum number of peers of the chain in the address book: [`MAX_PEERS_PER_CHAIN`]
+/// plus the important nodes of the chain.
+fn address_book_limit(
+    important_nodes: &HashMap<ChainId, HashSet<PeerId, fnv::FnvBuildHasher>, fnv::FnvBuildHasher>,
+    chain_id: ChainId,
+) -> usize {
+    MAX_PEERS_PER_CHAIN
+        + important_nodes
+            .get(&chain_id)
+            .map_or(0, |nodes| nodes.len())
+}
+
+/// Returns true if the peer is an important node (in practice a bootnode) of the chain. Important
+/// nodes are never removed from the address book to make room for discovered peers.
+fn is_important_node(
+    important_nodes: &HashMap<ChainId, HashSet<PeerId, fnv::FnvBuildHasher>, fnv::FnvBuildHasher>,
+    chain_id: ChainId,
+    peer_id: &PeerId,
+) -> bool {
+    important_nodes
+        .get(&chain_id)
+        .is_some_and(|nodes| nodes.contains(peer_id))
+}
+
+/// Removes a peer from the statement bookkeeping (V2/V3 peers, topology, steering) after the
+/// statement substream that follows its block announces substream may have gone, either because
+/// the block announces substream closed or because a secondary substream closed. Does nothing
+/// if the statement substream is still connected or if the peer is desired as a statement link.
+fn forget_following_statement_substream<TPlat: PlatformRef>(
+    task: &mut BackgroundTask<TPlat>,
+    chain_id: ChainId,
+    peer_id: &PeerId,
+) {
+    if task
+        .network
+        .gossip_is_connected(chain_id, peer_id, service::GossipKind::Statement)
+        || task
+            .network
+            .gossip_desired_iter(chain_id, service::GossipKind::Statement)
+            .any(|p| p == peer_id)
+    {
+        return;
+    }
+
+    if let Some(peers) = task.v2_statement_peers.get_mut(&chain_id) {
+        peers.remove(peer_id);
+    }
+    if let Some(peering) = &mut task.network[chain_id].statement_peering {
+        peering
+            .topology
+            .on_substream_closed(peer_id.clone(), &task.platform.now());
+        peering.steering.on_substream_closed(peer_id);
+    }
+}
+
+/// Returns true if `local_best` is at most [`BOOTNODE_ROTATION_SYNC_MARGIN`] blocks behind the
+/// highest of `peers_best`. Returns false if there is no peer.
+fn is_near_peers_best(local_best: u64, peers_best: impl Iterator<Item = u64>) -> bool {
+    peers_best
+        .max()
+        .is_some_and(|max| local_best.saturating_add(BOOTNODE_ROTATION_SYNC_MARGIN) >= max)
+}
+
+/// Picks a bootnode among the peers that hold an out-slot, to free its slot. Returns `None` if
+/// there is no such bootnode, if fewer than two slots are held, or if a slot doesn't have an open
+/// link yet. The latter makes the rotation wait until the previous replacement works.
+fn pick_bootnode_to_rotate<'a>(
+    slot_peers: impl Iterator<Item = &'a PeerId>,
+    is_bootnode: impl Fn(&PeerId) -> bool,
+    is_open: impl Fn(&PeerId) -> bool,
+) -> Option<&'a PeerId> {
+    let slot_peers = slot_peers.collect::<Vec<_>>();
+    if slot_peers.len() < 2 || !slot_peers.iter().all(|p| is_open(p)) {
+        return None;
+    }
+    slot_peers.into_iter().find(|p| is_bootnode(p))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Role, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
-        dispatch_find_node_requests, pop_p2p_if_matches, service,
+        Role, StatementEvent, TopicAffinity, TopicAffinityConfig, combined_topic_affinity,
+        dispatch_find_node_requests, dispatch_statement_event, is_near_peers_best,
+        pick_bootnode_to_rotate, pop_p2p_if_matches, service,
     };
     use core::time::Duration;
     use rand_chacha::rand_core::SeedableRng as _;
@@ -4533,6 +4777,60 @@ mod tests {
         false_positive_rate: 0.01,
     };
 
+    fn rotation_peers() -> [PeerId; 3] {
+        [1u8, 2, 3].map(|n| {
+            PeerId::from_public_key(&smoldot::libp2p::peer_id::PublicKey::Ed25519([n; 32]))
+        })
+    }
+
+    #[test]
+    fn rotate_picks_bootnode_when_another_link_is_open() {
+        let [boot, other, _] = rotation_peers();
+        let picked = pick_bootnode_to_rotate([&boot, &other].into_iter(), |p| *p == boot, |_| true);
+        assert_eq!(picked, Some(&boot));
+    }
+
+    #[test]
+    fn rotate_keeps_last_open_link() {
+        let [boot, other, _] = rotation_peers();
+        let picked =
+            pick_bootnode_to_rotate([&boot, &other].into_iter(), |p| *p == boot, |p| *p == boot);
+        assert_eq!(picked, None);
+    }
+
+    #[test]
+    fn near_peers_best() {
+        assert!(!is_near_peers_best(100, [].into_iter()));
+        assert!(is_near_peers_best(100, [90, 104].into_iter()));
+        assert!(!is_near_peers_best(100, [90, 105].into_iter()));
+        assert!(is_near_peers_best(110, [100].into_iter()));
+    }
+
+    #[test]
+    fn rotate_waits_for_pending_slot() {
+        let [boot, other, pending] = rotation_peers();
+        let picked = pick_bootnode_to_rotate(
+            [&boot, &other, &pending].into_iter(),
+            |p| *p == boot,
+            |p| *p != pending,
+        );
+        assert_eq!(picked, None);
+    }
+
+    #[test]
+    fn rotate_works_when_all_slots_are_bootnodes() {
+        let [a, b, _] = rotation_peers();
+        let picked = pick_bootnode_to_rotate([&a, &b].into_iter(), |_| true, |_| true);
+        assert_eq!(picked, Some(&a));
+    }
+
+    #[test]
+    fn rotate_nothing_without_bootnode_slot() {
+        let [a, b, c] = rotation_peers();
+        let picked = pick_bootnode_to_rotate([&a, &b].into_iter(), |p| *p == c, |_| true);
+        assert_eq!(picked, None);
+    }
+
     #[test]
     fn combined_topic_affinity_no_subscriber() {
         let (filter, topics) = combined_topic_affinity([].iter(), &AFFINITY_CONFIG);
@@ -4540,9 +4838,6 @@ mod tests {
         // Empty subscription set: no topics are ever in the filter.
         assert!(!filter.contains(&[1u8; 32]));
         assert!(topics.is_empty());
-        // A statement with no topics (broadcast) still matches.
-        let broadcast: &[&[u8; 32]] = &[];
-        assert!(filter.matches_statement(broadcast));
     }
 
     #[test]
@@ -4642,6 +4937,60 @@ mod tests {
             })
             .unwrap();
         (network, chain_id)
+    }
+
+    #[test]
+    fn statement_event_removes_full_and_closed_subscribers() {
+        let (mut network, chain_id) = empty_network();
+        let other_chain_id = network
+            .add_chain(service::ChainConfig {
+                user_data: (),
+                genesis_hash: [1; 32],
+                fork_id: None,
+                block_number_bytes: 4,
+                grandpa_protocol_config: None,
+                allow_inbound_block_requests: false,
+                best_hash: [1; 32],
+                best_number: 0,
+                role: Role::Light,
+                enable_statement_protocol: false,
+            })
+            .unwrap();
+        let event = StatementEvent::StatementsNotification {
+            peer_id: peer(PEER_A),
+            statements: Vec::new(),
+        };
+
+        let (full_tx, full_rx) = async_channel::bounded(1);
+        let (free_tx, free_rx) = async_channel::bounded(1);
+        let (closed_tx, closed_rx) = async_channel::bounded(1);
+        drop(closed_rx);
+        let (other_chain_tx, other_chain_rx) = async_channel::bounded(1);
+        let mut senders = vec![
+            (chain_id, full_tx),
+            (chain_id, closed_tx),
+            (chain_id, free_tx),
+            (other_chain_id, other_chain_tx),
+        ];
+
+        assert_eq!(
+            dispatch_statement_event(&mut senders, chain_id, event.clone()),
+            0
+        );
+        assert_eq!(senders.len(), 3);
+        free_rx.try_recv().unwrap();
+
+        // The first subscriber never read its event. It keeps that event and loses its channel,
+        // and only the second subscriber gets the next event.
+        assert_eq!(dispatch_statement_event(&mut senders, chain_id, event), 1);
+        assert_eq!(senders.len(), 2);
+        full_rx.try_recv().unwrap();
+        assert!(matches!(
+            full_rx.try_recv(),
+            Err(async_channel::TryRecvError::Closed)
+        ));
+        assert_eq!(free_rx.len(), 1);
+        assert!(other_chain_rx.is_empty());
     }
 
     // With no connections every candidate returns `NoConnection`, so all are skipped and no
