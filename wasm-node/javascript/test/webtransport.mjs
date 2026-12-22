@@ -473,9 +473,10 @@ test.serial('WebRTC grants no credit when an opened stream is rejected', async t
     t.false(cfg.events.some(event => event[0] === 'credit'));
 });
 
-for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
+for (const worker of [false, true]) for (const { name, blocked, unclaimed, paused } of [
     { name: 'response', blocked: false, unclaimed: false },
     { name: 'blocked response', blocked: true, unclaimed: false },
+    { name: 'blocked response after FIN during a read pause', blocked: true, paused: true },
     { name: 'response with an unclaimed stream', blocked: false, unclaimed: true },
     { name: 'blocked response with an unclaimed stream', blocked: true, unclaimed: true },
 ]) {
@@ -485,7 +486,22 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
         const callbacksAfterDrop = [];
         const openedStreams = new Set();
         const droppedStreams = new Set();
+        const requestReceived = deferred();
         let dropped = false;
+        function respondAndDrop(id, stream) {
+            const { bindings, memory } = wasm;
+            new Uint8Array(memory.buffer)[200] = 42;
+            new DataView(memory.buffer).setUint32(100, 200, true);
+            new DataView(memory.buffer).setUint32(104, 1, true);
+            bindings.stream_send(id, stream, 100, 1);
+            bindings.stream_send_close(id, stream);
+            droppedStreams.add(stream);
+            bindings.connection_stream_reset(id, stream);
+            if (!unclaimed) {
+                dropped = true;
+                bindings.reset_connection(id);
+            }
+        }
         const wasm = fakeWasm(t, {
             connection_multi_stream_set_handshake_info() { },
             connection_stream_opened(_, stream) { openedStreams.add(stream); },
@@ -493,19 +509,12 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
             stream_writable_bytes(_, stream) { if (dropped || droppedStreams.has(stream)) callbacksAfterDrop.push('credit'); },
             stream_message(id, stream, index) {
                 if (dropped || droppedStreams.has(stream)) callbacksAfterDrop.push('message');
-                const { bindings, memory } = wasm;
-                if (bindings.buffer_size(index) !== 0) return;
-                new Uint8Array(memory.buffer)[200] = 42;
-                new DataView(memory.buffer).setUint32(100, 200, true);
-                new DataView(memory.buffer).setUint32(104, 1, true);
-                bindings.stream_send(id, stream, 100, 1);
-                bindings.stream_send_close(id, stream);
-                droppedStreams.add(stream);
-                bindings.connection_stream_reset(id, stream);
-                if (!unclaimed) {
-                    dropped = true;
-                    bindings.reset_connection(id);
+                if (paused) {
+                    t.is(wasm.bindings.buffer_size(index), 65536);
+                    requestReceived.resolve();
+                    return 1;
                 }
+                if (wasm.bindings.buffer_size(index) === 0) respondAndDrop(id, stream);
             },
         });
         t.teardown(() => connection?.reset());
@@ -536,7 +545,17 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
         const raw = rawStream(() => blocked ? write.promise : undefined);
         sessions[0].incoming.enqueue(raw.stream);
         await tick();
+        if (paused) {
+            raw.controller.enqueue(new Uint8Array(65536));
+            await requestReceived.promise;
+        }
         raw.controller.close();
+        if (paused) {
+            // The browser sees FIN while Rust has paused the reader at the receive window.
+            // Rust consumes the request, replies and drops both handles without another poll.
+            await tick();
+            respondAndDrop(1, 0);
+        }
         let unclaimedStream;
         if (unclaimed) {
             while (!events.some(event => event.ty === 'connection-stream-reset' && event.streamId === 0)) await tick();
@@ -555,7 +574,8 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
         if (blocked) t.false(raw.events.includes('fin'));
         write.resolve();
         await tick();
-        t.true(raw.events.includes('fin'));
+        t.deepEqual(raw.events, [[42], 'fin']);
+        t.false(raw.stream.readable.locked);
         if (unclaimed) {
             t.true(unclaimedStream.events.includes('abort'));
             t.true(unclaimedStream.events.includes('cancel'));
@@ -741,6 +761,27 @@ for (const worker of [false, true]) {
         t.deepEqual(await reset.promise, [1, 0, 1, 7]);
     });
 }
+
+test.serial('FIN waits for the last paused delivery before reaching Rust', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const ack = deferred();
+    const lengths = [];
+    cfg.onMessage = bytes => {
+        lengths.push(bytes.length);
+        if (bytes.length) return ack.promise;
+    };
+    const raw = rawStream();
+    await open(connection, session, raw);
+    raw.controller.enqueue(new Uint8Array(65536));
+    await tick();
+    raw.controller.close();
+    await tick();
+    t.deepEqual(lengths, [65536]);
+    ack.resolve();
+    await tick();
+    t.deepEqual(lengths, [65536, 0]);
+    t.false(raw.stream.readable.locked);
+});
 
 test.serial('receiving waits for delivery acknowledgement', async t => {
     const { cfg, connection, session } = await setup(t);

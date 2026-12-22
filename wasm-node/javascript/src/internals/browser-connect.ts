@@ -602,8 +602,12 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         stream.finishDraining?.();
         stream.finishDraining = undefined;
         void stream.writer.abort().catch(() => {}).finally(() => stream.writer.releaseLock());
-        if (!stream.readClosed)
+        if (stream.readClosed) {
+            // A paused read loop may not have reached releaseLock() yet.
+            stream.reader.releaseLock();
+        } else {
             void stream.reader.cancel().catch(() => {}).finally(() => stream.reader.releaseLock());
+        }
     };
     const stop = (reason?: string) => {
         if (!connectionOpen)
@@ -692,8 +696,12 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         if (direction === 'inbound') inboundStreams.add(id);
         await config.onStreamOpened(id, direction);
         if (!connectionOpen || connectionDropped || !stream.active || stream.draining) return;
-        // A reset can arrive while onMessage is paused and no read() is pending.
-        void stream.reader.closed.catch(error => failStream(id, stream, error));
+        // FIN or a reset can arrive while onMessage is paused. Record FIN now so a drop
+        // drains queued writes. The read loop delivers FIN to Rust after the last chunk.
+        void stream.reader.closed.then(
+            () => { if (stream.active) stream.readClosed = true; },
+            error => failStream(id, stream, error),
+        );
         void stream.writer.closed.catch(() => stopSending(id, stream));
         config.onWritableBytes(windowBytes, id);
         void (async () => {
