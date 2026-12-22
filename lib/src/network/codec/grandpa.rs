@@ -466,4 +466,16 @@ mod tests {
 
         assert_eq!(actual, expected);
     }
+
+    #[test]
+    fn catch_up_with_truncated_precommit() {
+        // Catch-up message: set id, round, no prevote, then one precommit cut off after 10 of
+        // its 132 bytes.
+        let mut message = vec![4];
+        message.extend_from_slice(&[0; 16]);
+        message.extend_from_slice(&[0, 4]);
+        message.extend_from_slice(&[0; 10]);
+
+        assert!(super::decode_grandpa_notification(&message, 4).is_err());
+    }
 }
