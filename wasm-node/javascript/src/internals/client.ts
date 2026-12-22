@@ -76,10 +76,13 @@ export interface Connection {
      * must be called again. If only a substream is shut down, the `onStreamReset` and `onMessage`
      * callbacks must not be called again with that substream.
      *
-     * For WebTransport, `graceful` lets queued writes finish after remote FIN and
-     * `closeSend`, within the transport's drain budget and timeout. Callbacks stop immediately.
+     * For WebTransport, a stream whose remote FIN has been received and whose sending side has
+     * been closed with `closeSend` keeps sending its queued writes, within the transport's drain
+     * budget and timeout. On a final connection drop, passing `drainRetiredStreams` lets those
+     * streams finish and returns a promise until the session closes. A shutdown or panic calls
+     * `reset()` to abort immediately, including any drain already in progress.
      */
-    reset(streamId?: number, graceful?: boolean): void;
+    reset(streamId?: number, drainRetiredStreams?: boolean): void | Promise<void>;
 
     /**
      * Queues data to be sent on the given connection.
@@ -258,6 +261,8 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
         chainIds: WeakMap<Chain, number>,
         // List of all active connections. Keys are IDs assigned by the instance.
         connections: Map<number, Connection>,
+        // WebTransport sessions still writing after the instance dropped its last handle.
+        drainingConnections: Set<Connection>,
         // FIFO queue. When `addChain` is called, an entry is added to this queue. When the
         // instance notifies that a chainId has been allocated, an entry is popped.
         addChainIdAllocations: Array<(outcome: { success: true, chainId: number } | { success: false, error: string }) => void>,
@@ -276,10 +281,18 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
         instance: { status: "not-created" },
         chainIds: new WeakMap(),
         connections: new Map(),
+        drainingConnections: new Set(),
         addChainIdAllocations: [],
         addChainResults: new Map(),
         onExecutorShutdownOrWasmPanic: () => { },
         chains: new Map(),
+    };
+
+    const resetAllConnections = () => {
+        state.connections.forEach(connection => connection.reset());
+        state.connections.clear();
+        state.drainingConnections.forEach(connection => connection.reset());
+        state.drainingConnections.clear();
     };
 
     // Callback called during the execution of the instance.
@@ -299,8 +312,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
                     error: new CrashError(event.message),
                 }
 
-                state.connections.forEach((connec) => connec.reset());
-                state.connections.clear();
+                resetAllConnections();
 
                 for (const addChainResult of state.addChainIdAllocations) {
                     addChainResult({ success: false, error: "Smoldot has crashed" });
@@ -405,8 +417,12 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
             }
             case "connection-reset": {
                 const connection = state.connections.get(event.connectionId)!;
-                connection.reset(undefined, event.graceful);
                 state.connections.delete(event.connectionId);
+                const drained = connection.reset(undefined, true);
+                if (drained) {
+                    state.drainingConnections.add(connection);
+                    void drained.then(() => state.drainingConnections.delete(connection));
+                }
                 break;
             }
             case "connection-stream-open": {
@@ -416,7 +432,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
             }
             case "connection-stream-reset": {
                 const connection = state.connections.get(event.connectionId)!;
-                connection.reset(event.streamId, event.graceful);
+                connection.reset(event.streamId);
                 break;
             }
             case "stream-send": {
@@ -694,8 +710,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
             // the error.
             if (state.instance.status === "ready")
                 state.instance = { status: "destroyed", error: new AlreadyDestroyedError() };
-            state.connections.forEach((connec) => connec.reset());
-            state.connections.clear();
+            resetAllConnections();
             for (const addChainResult of state.addChainIdAllocations) {
                 addChainResult({ success: false, error: "Client.terminate() has been called" });
             }

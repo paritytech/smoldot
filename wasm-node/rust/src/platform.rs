@@ -395,49 +395,45 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
         let connection_id = lock.next_connection_id;
         lock.next_connection_id += 1;
 
-        let webtransport = matches!(
-            address,
-            smoldot_light::platform::MultiStreamAddress::WebTransport { .. }
-        );
-        let encoded_address: Vec<u8> = match address {
+        let (webtransport, encoded_address): (bool, Vec<u8>) = match address {
             smoldot_light::platform::MultiStreamAddress::WebRtc {
-                ip: IpAddr::V4(ip),
+                ip,
                 port,
                 remote_certificate_sha256,
-            } => iter::once(16u8)
-                .chain(port.to_be_bytes())
-                .chain(remote_certificate_sha256.iter().copied())
-                .chain(ip.to_string().bytes())
-                .collect(),
-            smoldot_light::platform::MultiStreamAddress::WebRtc {
-                ip: IpAddr::V6(ip),
-                port,
-                remote_certificate_sha256,
-            } => iter::once(17u8)
-                .chain(port.to_be_bytes())
-                .chain(remote_certificate_sha256.iter().copied())
-                .chain(ip.to_string().bytes())
-                .collect(),
+            } => (
+                false,
+                iter::once(if ip.is_ipv4() { 16u8 } else { 17u8 })
+                    .chain(port.to_be_bytes())
+                    .chain(remote_certificate_sha256.iter().copied())
+                    .chain(ip.to_string().bytes())
+                    .collect(),
+            ),
             smoldot_light::platform::MultiStreamAddress::WebRtcDns {
                 hostname,
                 family,
                 port,
                 remote_certificate_sha256,
-            } => iter::once(18u8)
-                .chain(port.to_be_bytes())
-                .chain(iter::once(match family {
-                    smoldot_light::platform::DnsFamily::Any => 0u8,
-                    smoldot_light::platform::DnsFamily::Ipv4 => 4u8,
-                    smoldot_light::platform::DnsFamily::Ipv6 => 6u8,
-                }))
-                .chain(remote_certificate_sha256.iter().copied())
-                .chain(hostname.as_bytes().iter().copied())
-                .collect(),
+            } => (
+                false,
+                iter::once(18u8)
+                    .chain(port.to_be_bytes())
+                    .chain(iter::once(match family {
+                        smoldot_light::platform::DnsFamily::Any => 0u8,
+                        smoldot_light::platform::DnsFamily::Ipv4 => 4u8,
+                        smoldot_light::platform::DnsFamily::Ipv6 => 6u8,
+                    }))
+                    .chain(remote_certificate_sha256.iter().copied())
+                    .chain(hostname.as_bytes().iter().copied())
+                    .collect(),
+            ),
             smoldot_light::platform::MultiStreamAddress::WebTransport {
                 ip,
                 port,
                 cert_hashes,
-            } => encode_webtransport_address(ip, port, cert_hashes).unwrap_or_default(),
+            } => (
+                true,
+                encode_webtransport_address(ip, port, cert_hashes).unwrap_or_default(),
+            ),
         };
 
         if !encoded_address.is_empty() {

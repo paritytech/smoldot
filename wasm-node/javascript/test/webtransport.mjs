@@ -17,6 +17,7 @@
 
 import test from 'ava';
 import { connect } from '../dist/mjs/internals/browser-connect.js';
+import { start as startClient } from '../dist/mjs/internals/client.js';
 import { connectToInstanceServer, startInstanceServer } from '../dist/mjs/internals/remote-instance.js';
 import { decodeWebTransportAddress, encodeMultistreamHandshakeInfo, startLocalInstance } from '../dist/mjs/internals/local-instance.js';
 
@@ -523,8 +524,8 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
                 });
             } else if (event.ty === 'stream-send') connection.send(event.data, event.streamId);
             else if (event.ty === 'stream-send-close') connection.closeSend(event.streamId);
-            else if (event.ty === 'connection-stream-reset') connection.reset(event.streamId, event.graceful);
-            else if (event.ty === 'connection-reset') connection.reset(undefined, event.graceful);
+            else if (event.ty === 'connection-stream-reset') connection.reset(event.streamId);
+            else if (event.ty === 'connection-reset') connection.reset(undefined, true);
         };
         instance = await startInstance(t, wasm, worker, eventCallback);
         newConnection(wasm, 1, encodeWebTransportAddress(), 1000);
@@ -550,8 +551,6 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
         }
         while (!events.some(event => event.ty === 'connection-reset')) await tick();
         await tick();
-        t.true(events.some(event => event.ty === 'connection-stream-reset' && event.graceful === true));
-        t.true(events.some(event => event.ty === 'connection-reset' && event.graceful === true));
         t.deepEqual(raw.events.filter(Array.isArray), [[42]]);
         if (blocked) t.false(raw.events.includes('fin'));
         write.resolve();
@@ -563,12 +562,80 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed } of [
             t.false(unclaimedStream.events.includes('fin'));
             const drops = events.filter(event => event.ty === 'connection-stream-reset' || event.ty === 'connection-reset');
             t.deepEqual(drops.map(event => event.streamId), [0, 1, undefined]);
-            t.is(drops[1].graceful, undefined);
-            t.is(drops[2].graceful, true);
         }
         t.deepEqual(callbacksAfterDrop, []);
     });
 }
+
+test.serial('worker drains a stream dropped after the page reads FIN but before the worker gets it', async t => {
+    const sessions = mockWebTransport(t);
+    let connection, instance;
+    const finPosted = deferred(), finalDrop = deferred(), writeStarted = deferred();
+    let finSeenByRust = false;
+    const wasm = fakeWasm(t, {
+        connection_multi_stream_set_handshake_info() { },
+        connection_stream_opened() { },
+        stream_reset() { },
+        stream_writable_bytes() { },
+        stream_message(id, stream, index) {
+            const { bindings, memory } = wasm;
+            if (bindings.buffer_size(index) === 0) {
+                finSeenByRust = true;
+                return 0;
+            }
+            new Uint8Array(memory.buffer)[200] = 42;
+            new DataView(memory.buffer).setUint32(100, 200, true);
+            new DataView(memory.buffer).setUint32(104, 1, true);
+            bindings.stream_send(id, stream, 100, 1);
+            bindings.stream_send_close(id, stream);
+            return 0;
+        },
+    });
+    t.teardown(() => connection?.reset());
+    const eventCallback = event => {
+        if (event.ty === 'new-connection') {
+            connection = connect({
+                address: event.address,
+                onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
+                onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
+                onMessage: (data, id) => {
+                    const delivered = instance.streamMessage(1, data, id);
+                    if (data.length === 0) finPosted.resolve();
+                    return delivered;
+                },
+                onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),
+                onStreamSendClosed: () => { },
+                onStreamReset: (id, reason, code) => instance.streamReset(1, id, reason, code),
+                onConnectionReset: () => { },
+            });
+        } else if (event.ty === 'stream-send') connection.send(event.data, event.streamId);
+        else if (event.ty === 'stream-send-close') connection.closeSend(event.streamId);
+        else if (event.ty === 'connection-stream-reset') connection.reset(event.streamId);
+        else if (event.ty === 'connection-reset') {
+            connection.reset(undefined, true);
+            finalDrop.resolve();
+        }
+    };
+    instance = await startInstance(t, wasm, true, eventCallback);
+    newConnection(wasm, 1, encodeWebTransportAddress(), 1000);
+    while (!sessions.length) await tick();
+    sessions[0].readyControl.resolve();
+    await tick();
+    const write = deferred();
+    const raw = rawStream(() => { writeStarted.resolve(); return write.promise; });
+    sessions[0].incoming.enqueue(raw.stream);
+    raw.controller.enqueue(new Uint8Array([1]));
+    await writeStarted.promise;
+    raw.controller.close();
+    await finPosted.promise;
+    t.false(finSeenByRust);
+    wasm.bindings.connection_stream_reset(1, 0);
+    wasm.bindings.reset_connection(1);
+    await finalDrop.promise;
+    write.resolve();
+    await sessions[0].closed;
+    t.deepEqual(raw.events, [[42], 'fin']);
+});
 
 for (const worker of [false, true]) {
     test.serial(`${worker ? 'worker' : 'local'} preserves optional reset codes across the Wasm ABI`, async t => {
@@ -718,7 +785,7 @@ test.serial('write failure after dropping handles closes the session without cal
     await tick();
     connection.send([new Uint8Array([42])], 0);
     connection.closeSend(0);
-    connection.reset(0, true);
+    connection.reset(0);
     connection.reset(undefined, true);
     const count = cfg.events.length;
     writing.reject(new Error('peer stopped receiving'));
@@ -764,6 +831,93 @@ for (const name of ['QuotaExceededError', 'NetworkError']) {
         t.false(cfg.events.some(event => event[0] === 'reset'));
     });
 }
+
+test.serial('consecutive NetworkErrors expire while explicit quota waits get a fresh deadline', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const originalNow = Object.getOwnPropertyDescriptor(performance, 'now');
+    let now = 0;
+    Object.defineProperty(performance, 'now', { configurable: true, value: () => now });
+    t.teardown(() => {
+        if (originalNow) Object.defineProperty(performance, 'now', originalNow);
+        else delete performance.now;
+    });
+    const failures = [
+        [0, 'NetworkError'],
+        [30_000, 'QuotaExceededError'],
+        [60_000, 'NetworkError'],
+        [79_999, 'NetworkError'],
+        [80_000, 'NetworkError'],
+    ];
+    let attempts = 0;
+    session.createBidirectionalStream = async () => {
+        const [time, name] = failures[attempts++];
+        now = time;
+        throw new DOMException('stream creation failed', name);
+    };
+    connection.openOutSubstream();
+    await session.closed;
+    await tick();
+    t.is(attempts, failures.length);
+    t.deepEqual(cfg.events.filter(e => e[0] === 'reset'), [['reset', 'stream creation failed']]);
+});
+
+for (const dropFinalHandle of [false, true]) {
+    test.serial(`forced shutdown cancels a blocked drain (final handle dropped: ${dropFinalHandle})`, async t => {
+        const { cfg, connection, session } = await setup(t);
+        const drainWrite = deferred(), liveWrite = deferred();
+        const draining = rawStream(() => drainWrite.promise), live = rawStream(() => liveWrite.promise);
+        await open(connection, session, draining);
+        await open(connection, session, live);
+        draining.controller.close();
+        await tick();
+        connection.send([Uint8Array.of(42)], 0);
+        connection.closeSend(0);
+        connection.reset(0);
+        connection.send([Uint8Array.of(1)], 1);
+        await tick();
+        t.deepEqual(draining.events, [[42]]);
+        t.deepEqual(live.events, [[1]]);
+        const before = cfg.events.length;
+        if (dropFinalHandle) connection.reset(undefined, true);
+        connection.reset();
+        await session.closed;
+        drainWrite.resolve();
+        liveWrite.resolve();
+        await tick();
+        t.deepEqual(draining.events, [[42], 'abort']);
+        t.is(cfg.events.length, before);
+    });
+}
+
+test.serial('client termination aborts outstanding drains and skips completed ones', async t => {
+    const wasm = fakeWasm(t);
+    const drains = [deferred(), deferred()];
+    const resets = [];
+    const client = startClient({}, { wasm: {} }, {
+        performanceNow: () => 0,
+        getRandomValues() { },
+        connect() {
+            const id = resets.length;
+            resets.push([]);
+            return {
+                reset(_streamId, drain) {
+                    resets[id].push(drain ? 'drain' : 'abort');
+                    if (drain) return drains[id].promise;
+                    drains[id].resolve();
+                },
+            };
+        },
+    });
+    await tick();
+    for (let id = 0; id < drains.length; ++id) {
+        newConnection(wasm, id, encodeWebTransportAddress(), 1000);
+        wasm.bindings.reset_connection(id);
+    }
+    drains[0].resolve();
+    await tick();
+    await client.terminate();
+    t.deepEqual(resets, [['drain'], ['drain', 'abort']]);
+});
 
 test.serial('dropping the connection cancels a pending reset report', async t => {
     const { cfg, connection, session } = await setup(t);
@@ -821,7 +975,7 @@ test.serial('draining streams do not count towards the inbound limit', async t =
     await tick();
     connection.send([new Uint8Array([1])], 0);
     connection.closeSend(0);
-    connection.reset(0, true);
+    connection.reset(0);
     for (let i = 0; i < 64; ++i) {
         session.incoming.enqueue(rawStream().stream);
         await tick();
@@ -843,7 +997,7 @@ test.serial('graceful drops have a separate, reusable drain budget', async t => 
         await tick();
         connection.send([new Uint8Array([1])], id);
         connection.closeSend(id);
-        connection.reset(id, true);
+        connection.reset(id);
         await tick();
         return raw.events;
     };

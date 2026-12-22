@@ -749,6 +749,9 @@ function connectWebTransport(config: ConnectionConfig): Connection {
 
     // The pinned DOM typings predate waitUntilAvailable.
     const openOptions: WebTransportSendStreamOptions & { waitUntilAvailable: boolean } = { waitUntilAvailable: true };
+    // Match the light client's 20-second outbound-open timeout for ambiguous failures.
+    const networkErrorTimeoutMs = 20_000;
+    let networkErrorSince: number | undefined;
     const tryOpenStream = async (session: WebTransport) => {
         let raw: WebTransportBidirectionalStream;
         try {
@@ -756,10 +759,18 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         } catch (error) {
             // Some browsers reject instead of waiting for credit. Chromium uses NetworkError
             // for stream creation failures. Session loss is reported by transport.closed.
-            if (error instanceof Error && (error.name === 'QuotaExceededError' || error.name === 'NetworkError'))
+            if (error instanceof Error && error.name === 'QuotaExceededError') {
+                networkErrorSince = undefined;
                 return false;
+            }
+            if (error instanceof Error && error.name === 'NetworkError') {
+                const now = performance.now();
+                networkErrorSince ??= now;
+                if (now - networkErrorSince < networkErrorTimeoutMs) return false;
+            }
             throw error;
         }
+        networkErrorSince = undefined;
         await registerStream(raw, 'outbound');
         return true;
     };
@@ -786,22 +797,21 @@ function connectWebTransport(config: ConnectionConfig): Connection {
     };
 
     return {
-        reset: (streamId?: number, graceful = false) => {
+        reset: (streamId?: number, drainRetiredStreams = false) => {
             if (streamId === undefined) {
-                if (graceful) {
-                    connectionDropped = true;
-                    // Queued writes keep the session alive after Rust drops its final handle.
-                    void Promise.all(Array.from(drainingStreams)).then(() => stop());
-                } else {
-                    // Also cancels a reset report that is still pending.
-                    connectionDropped = true;
-                    stop();
+                connectionDropped = true;
+                if (drainRetiredStreams && drainingStreams.size !== 0) {
+                    for (const [id, stream] of streams) {
+                        if (!stream.draining) disposeStream(id, stream);
+                    }
+                    return Promise.all(Array.from(drainingStreams)).then(() => stop());
                 }
+                stop();
                 return;
             }
             const stream = streams.get(streamId);
-            if (!stream) return;
-            if (!graceful || !stream.readClosed || !stream.writeClosing ||
+            if (!stream || stream.draining) return;
+            if (!stream.active || !stream.readClosed || !stream.writeClosing ||
                 drainingStreams.size >= maxDrainingStreams) {
                 disposeStream(streamId, stream);
                 return;
@@ -821,6 +831,7 @@ function connectWebTransport(config: ConnectionConfig): Connection {
                 disposeStream(streamId, stream);
             }).catch(() => {});
             drainingStreams.add(finished);
+            return;
         },
         openOutSubstream: () => {
             void openOutSubstream().catch(error => {

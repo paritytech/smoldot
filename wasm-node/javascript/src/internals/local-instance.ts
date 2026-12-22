@@ -68,9 +68,9 @@ export type Event =
     { ty: "wasm-panic", message: string, currentTask: string | null } |
     { ty: "executor-shutdown" } |
     { ty: "new-connection", connectionId: number, address: ParsedMultiaddr } |
-    { ty: "connection-reset", connectionId: number, graceful?: boolean } |
+    { ty: "connection-reset", connectionId: number } |
     { ty: "connection-stream-open", connectionId: number } |
-    { ty: "connection-stream-reset", connectionId: number, streamId: number, graceful?: boolean } |
+    { ty: "connection-stream-reset", connectionId: number, streamId: number } |
     { ty: "stream-send", connectionId: number, streamId?: number, data: Array<Uint8Array> } |
     { ty: "stream-send-close", connectionId: number, streamId?: number };
 
@@ -166,11 +166,9 @@ export interface Instance {
  * isn't sanitized. In other words, you know what you're doing.
  */
 export async function startLocalInstance(config: Config, wasmModule: WebAssembly.Module, eventCallback: (event: Event) => void): Promise<Instance> {
-    // Track remote FIN and queued local FIN so a drop can let pending writes finish, and the
-    // reads that Rust has paused.
+    // Track the reads that Rust has paused.
     const webTransportConnections = new Map<number, {
-        streams: Map<number, { readFin: boolean, writeFin: boolean, resumeRead?: () => void }>,
-        hasGracefulDrops: boolean,
+        streams: Map<number, { resumeRead?: () => void }>,
     }>();
     // Lets the paused reads of a stream, of a connection, or of all connections continue. A
     // stream or connection that is going away must not leave its reader waiting forever.
@@ -404,7 +402,7 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
                     if (addrPtr + addrLen > mem.length)
                         throw new Error('Truncated WebTransport address');
                     address = decodeWebTransportAddress(mem.subarray(addrPtr, addrPtr + addrLen));
-                    webTransportConnections.set(connectionId, { streams: new Map(), hasGracefulDrops: false });
+                    webTransportConnections.set(connectionId, { streams: new Map() });
                     break;
                 }
                 case 0:
@@ -467,11 +465,9 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
 
         // Must close and destroy the connection object.
         reset_connection: (connectionId: number) => {
-            const connection = webTransportConnections.get(connectionId);
-            const graceful = !!connection && connection.hasGracefulDrops && connection.streams.size === 0;
             resumeReads(connectionId);
             webTransportConnections.delete(connectionId);
-            eventCallback({ ty: "connection-reset", connectionId, ...(graceful ? { graceful } : {}) });
+            eventCallback({ ty: "connection-reset", connectionId });
         },
 
         // Opens a new substream on a multi-stream connection.
@@ -481,13 +477,9 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
 
         // Closes a substream on a multi-stream connection.
         connection_stream_reset: (connectionId: number, streamId: number) => {
-            const connection = webTransportConnections.get(connectionId);
-            const stream = connection?.streams.get(streamId);
-            const graceful = !!stream && stream.readFin && stream.writeFin;
             resumeReads(connectionId, streamId);
-            connection?.streams.delete(streamId);
-            if (connection && graceful) connection.hasGracefulDrops = true;
-            eventCallback({ ty: "connection-stream-reset", connectionId, streamId, ...(graceful ? { graceful } : {}) });
+            webTransportConnections.get(connectionId)?.streams.delete(streamId);
+            eventCallback({ ty: "connection-stream-reset", connectionId, streamId });
         },
 
         // Must queue the data found in the WebAssembly memory at the given pointer. It is assumed
@@ -511,8 +503,6 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         },
 
         stream_send_close: (connectionId: number, streamId: number) => {
-            const stream = webTransportConnections.get(connectionId)?.streams.get(streamId);
-            if (stream) stream.writeFin = true;
             // TODO: docs says the streamId is provided only for multi-stream connections, but here it's always provided
             eventCallback({ ty: "stream-send-close", connectionId, streamId });
         },
@@ -784,7 +774,6 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
 
         streamMessage: (connectionId: number, message: Uint8Array, streamId?: number) => {
             const stream = webTransportConnections.get(connectionId)?.streams.get(streamId!);
-            if (stream && message.length === 0) stream.readFin = true;
             if (!state.instance)
                 return;
             state.bufferIndices[0] = message;
@@ -797,7 +786,7 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         },
 
         streamOpened: (connectionId: number, streamId: number, direction: 'inbound' | 'outbound') => {
-            webTransportConnections.get(connectionId)?.streams.set(streamId, { readFin: false, writeFin: false });
+            webTransportConnections.get(connectionId)?.streams.set(streamId, {});
             if (!state.instance)
                 return;
             state.instance.exports.connection_stream_opened(
