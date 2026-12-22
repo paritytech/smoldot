@@ -335,6 +335,15 @@ export interface ClientOptions {
      * supported anyway.
      */
     forbidWebRtc?: boolean;
+
+    /**
+     * If `true`, then the client will never open any WebTransport connection.
+     * Defaults to `false`.
+     *
+     * This option has no effect in environments where WebTransport isn't supported anyway,
+     * such as Node.js, Deno, or browsers without the `WebTransport` API.
+     */
+    forbidWebTransport?: boolean;
 }
 
 /**

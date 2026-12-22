@@ -42,6 +42,7 @@ export {
  */
 export function startWithBytecode(options: ClientOptionsWithBytecode): Client {
     options.forbidWebRtc = true;
+    options.forbidWebTransport = true;
 
     return innerStart(options || {}, options.bytecode, {
         performanceNow: () => {

@@ -19,12 +19,14 @@ use crate::{bindings, timers::Delay};
 
 use futures_lite::future::FutureExt as _;
 
-use smoldot_light::platform::{SubstreamDirection, read_write};
+use smoldot_light::platform::{
+    MultiStreamConnection, MultiStreamHandshakeInfo, SubstreamDirection, read_write,
+};
 
 use alloc::{
     borrow::{Cow, ToOwned as _},
     boxed::Box,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     format,
     string::{String, ToString as _},
     vec::Vec,
@@ -67,15 +69,8 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
     type StreamConnectFuture = future::Ready<Self::Stream>;
     type ReadWriteAccess<'a> = ReadWriteAccess<'a>;
     type StreamErrorRef<'a> = StreamError;
-    type MultiStreamConnectFuture = pin::Pin<
-        Box<
-            dyn Future<
-                    Output = smoldot_light::platform::MultiStreamWebRtcConnection<
-                        Self::MultiStream,
-                    >,
-                > + Send,
-        >,
-    >;
+    type MultiStreamConnectFuture =
+        pin::Pin<Box<dyn Future<Output = MultiStreamConnection<Self::MultiStream>> + Send>>;
     type StreamUpdateFuture<'a> = pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
     type NextSubstreamFuture<'a> = pin::Pin<
         Box<
@@ -285,6 +280,8 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             smoldot_light::platform::ConnectionType::WebRtcIpv4 => 16,
             smoldot_light::platform::ConnectionType::WebRtcIpv6 => 17,
             smoldot_light::platform::ConnectionType::WebRtcDns => 18,
+            smoldot_light::platform::ConnectionType::WebTransportIpv4 => 20,
+            smoldot_light::platform::ConnectionType::WebTransportIpv6 => 21,
         };
 
         bindings::connection_type_supported(ty) != 0
@@ -367,32 +364,24 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             connection_id,
             Connection {
                 inner: ConnectionInner::SingleStreamMsNoiseYamux,
+                webtransport: false,
+                accept_substreams: false,
                 something_happened: event_listener::Event::new(),
             },
         );
         debug_assert!(_prev_value.is_none());
 
-        let _prev_value = lock.streams.insert(
-            (connection_id, None),
-            Stream {
-                reset: None,
-                messages_queue: VecDeque::with_capacity(8),
-                messages_queue_total_size: 0,
-                something_happened: event_listener::Event::new(),
-                writable_bytes_extra: 0,
-            },
-        );
+        let _prev_value = lock.streams.insert((connection_id, None), Stream::new());
         debug_assert!(_prev_value.is_none());
 
         future::ready(StreamWrapper {
             connection_id,
             stream_id: None,
             read_buffer: Vec::new(),
+            read_closed: false,
             inner_expected_incoming_bytes: Some(1),
             is_reset: None,
-            writable_bytes: 0,
             write_closable,
-            write_closed: false,
             when_wake_up: None,
         })
     }
@@ -406,62 +395,76 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
         let connection_id = lock.next_connection_id;
         lock.next_connection_id += 1;
 
-        let encoded_address: Vec<u8> = match address {
+        let (webtransport, encoded_address): (bool, Vec<u8>) = match address {
             smoldot_light::platform::MultiStreamAddress::WebRtc {
-                ip: IpAddr::V4(ip),
+                ip,
                 port,
                 remote_certificate_sha256,
-            } => iter::once(16u8)
-                .chain(port.to_be_bytes())
-                .chain(remote_certificate_sha256.iter().copied())
-                .chain(ip.to_string().bytes())
-                .collect(),
-            smoldot_light::platform::MultiStreamAddress::WebRtc {
-                ip: IpAddr::V6(ip),
-                port,
-                remote_certificate_sha256,
-            } => iter::once(17u8)
-                .chain(port.to_be_bytes())
-                .chain(remote_certificate_sha256.iter().copied())
-                .chain(ip.to_string().bytes())
-                .collect(),
+            } => (
+                false,
+                iter::once(if ip.is_ipv4() { 16u8 } else { 17u8 })
+                    .chain(port.to_be_bytes())
+                    .chain(remote_certificate_sha256.iter().copied())
+                    .chain(ip.to_string().bytes())
+                    .collect(),
+            ),
             smoldot_light::platform::MultiStreamAddress::WebRtcDns {
                 hostname,
                 family,
                 port,
                 remote_certificate_sha256,
-            } => iter::once(18u8)
-                .chain(port.to_be_bytes())
-                .chain(iter::once(match family {
-                    smoldot_light::platform::DnsFamily::Any => 0u8,
-                    smoldot_light::platform::DnsFamily::Ipv4 => 4u8,
-                    smoldot_light::platform::DnsFamily::Ipv6 => 6u8,
-                }))
-                .chain(remote_certificate_sha256.iter().copied())
-                .chain(hostname.as_bytes().iter().copied())
-                .collect(),
+            } => (
+                false,
+                iter::once(18u8)
+                    .chain(port.to_be_bytes())
+                    .chain(iter::once(match family {
+                        smoldot_light::platform::DnsFamily::Any => 0u8,
+                        smoldot_light::platform::DnsFamily::Ipv4 => 4u8,
+                        smoldot_light::platform::DnsFamily::Ipv6 => 6u8,
+                    }))
+                    .chain(remote_certificate_sha256.iter().copied())
+                    .chain(hostname.as_bytes().iter().copied())
+                    .collect(),
+            ),
+            smoldot_light::platform::MultiStreamAddress::WebTransport {
+                ip,
+                port,
+                cert_hashes,
+            } => (
+                true,
+                encode_webtransport_address(ip, port, cert_hashes).unwrap_or_default(),
+            ),
         };
 
-        bindings::connection_new(
-            connection_id,
-            u32::try_from(encoded_address.as_ptr().addr()).unwrap(),
-            u32::try_from(encoded_address.len()).unwrap(),
-        );
+        if !encoded_address.is_empty() {
+            bindings::connection_new(
+                connection_id,
+                u32::try_from(encoded_address.as_ptr().addr()).unwrap(),
+                u32::try_from(encoded_address.len()).unwrap(),
+            );
+        }
 
         let _prev_value = lock.connections.insert(
             connection_id,
             Connection {
-                inner: ConnectionInner::MultiStreamUnknownHandshake {
-                    opened_substreams_to_pick_up: VecDeque::with_capacity(0),
-                    connection_handles_alive: 1,
+                webtransport,
+                accept_substreams: true,
+                inner: if encoded_address.is_empty() {
+                    ConnectionInner::Reset {
+                        _message: "WebTransport requires a non-empty certificate hash list".into(),
+                        connection_handles_alive: 1,
+                    }
+                } else {
+                    initial_multistream_state(webtransport)
                 },
                 something_happened: event_listener::Event::new(),
             },
         );
         debug_assert!(_prev_value.is_none());
 
+        let connection_handle = MultiStreamWrapper(connection_id);
         Box::pin(async move {
-            // Wait until the connection state is no longer "unknown handshake".
+            // WebRTC needs the local certificate hash before the Noise handshake can start.
             let mut lock = loop {
                 let something_happened = {
                     let mut lock = STATE.try_lock().unwrap();
@@ -469,7 +472,11 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
 
                     if matches!(
                         connection.inner,
-                        ConnectionInner::Reset { .. } | ConnectionInner::MultiStreamWebRtc { .. }
+                        ConnectionInner::Reset { .. }
+                            | ConnectionInner::MultiStream {
+                                handshake_info: Some(_),
+                                ..
+                            }
                     ) {
                         break lock;
                     }
@@ -483,26 +490,31 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
 
             let connection = lock.connections.get_mut(&connection_id).unwrap();
 
-            match &mut connection.inner {
-                ConnectionInner::SingleStreamMsNoiseYamux { .. }
-                | ConnectionInner::MultiStreamUnknownHandshake { .. } => {
+            let handshake_info = match &connection.inner {
+                ConnectionInner::SingleStreamMsNoiseYamux
+                | ConnectionInner::MultiStream {
+                    handshake_info: None,
+                    ..
+                } => {
                     unreachable!()
                 }
-                ConnectionInner::MultiStreamWebRtc {
-                    local_tls_certificate_sha256,
+                ConnectionInner::MultiStream {
+                    handshake_info: Some(handshake_info),
                     ..
-                } => smoldot_light::platform::MultiStreamWebRtcConnection {
-                    connection: MultiStreamWrapper(connection_id),
-                    local_tls_certificate_sha256: *local_tls_certificate_sha256,
-                },
+                } => *handshake_info,
+                ConnectionInner::Reset { .. } if webtransport => {
+                    MultiStreamHandshakeInfo::WebTransport
+                }
                 ConnectionInner::Reset { .. } => {
-                    // If the connection was already reset, we proceed anyway but provide a fake
-                    // certificate hash. This has absolutely no consequence.
-                    smoldot_light::platform::MultiStreamWebRtcConnection {
-                        connection: MultiStreamWrapper(connection_id),
+                    // A reset connection yields no substreams, so this hash is unused.
+                    MultiStreamHandshakeInfo::WebRtc {
                         local_tls_certificate_sha256: [0; 32],
                     }
                 }
+            };
+            MultiStreamConnection {
+                connection: connection_handle,
+                handshake_info,
             }
         })
     }
@@ -514,19 +526,14 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
         let connection_id = *connection_id;
 
         Box::pin(async move {
-            let (stream_id, direction) = loop {
+            let (stream_id, direction, write_closable) = loop {
                 let something_happened = {
                     let mut lock = STATE.try_lock().unwrap();
                     let connection = lock.connections.get_mut(&connection_id).unwrap();
 
                     match &mut connection.inner {
                         ConnectionInner::Reset { .. } => return None,
-                        ConnectionInner::MultiStreamWebRtc {
-                            opened_substreams_to_pick_up,
-                            connection_handles_alive,
-                            ..
-                        }
-                        | ConnectionInner::MultiStreamUnknownHandshake {
+                        ConnectionInner::MultiStream {
                             opened_substreams_to_pick_up,
                             connection_handles_alive,
                             ..
@@ -535,7 +542,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
                                 opened_substreams_to_pick_up.pop_front()
                             {
                                 *connection_handles_alive += 1;
-                                break (substream, direction);
+                                break (substream, direction, connection.webtransport);
                             }
                         }
                         ConnectionInner::SingleStreamMsNoiseYamux { .. } => {
@@ -554,11 +561,10 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
                     connection_id,
                     stream_id: Some(stream_id),
                     read_buffer: Vec::new(),
+                    read_closed: false,
                     inner_expected_incoming_bytes: Some(1),
                     is_reset: None,
-                    writable_bytes: 0,
-                    write_closable: false, // Note: this is currently hardcoded for WebRTC.
-                    write_closed: false,
+                    write_closable,
                     when_wake_up: None,
                 },
                 direction,
@@ -567,7 +573,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
     }
 
     fn open_out_substream(&self, MultiStreamWrapper(connection_id): &mut Self::MultiStream) {
-        match STATE
+        let open = match STATE
             .try_lock()
             .unwrap()
             .connections
@@ -575,14 +581,17 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             .unwrap()
             .inner
         {
-            ConnectionInner::MultiStreamWebRtc { .. }
-            | ConnectionInner::MultiStreamUnknownHandshake { .. } => {
-                bindings::connection_stream_open(*connection_id);
-            }
-            ConnectionInner::Reset { .. } => {}
+            ConnectionInner::MultiStream { .. } => true,
+            ConnectionInner::Reset { .. } => false,
             ConnectionInner::SingleStreamMsNoiseYamux { .. } => {
                 unreachable!()
             }
+        };
+
+        // `STATE` is unlocked at this point, so that a host that reports a connection reset
+        // from within this call doesn't find it locked.
+        if open {
+            bindings::connection_stream_open(*connection_id);
         }
     }
 
@@ -598,54 +607,45 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             }
 
             loop {
-                let listener = {
+                let (listener, resume_reading) = {
                     let mut lock = STATE.try_lock().unwrap();
                     let stream_inner = lock
                         .streams
                         .get_mut(&(stream.connection_id, stream.stream_id))
                         .unwrap();
 
-                    if let Some(msg) = &stream_inner.reset {
-                        stream.is_reset = Some(msg.clone());
+                    if let Some(error) = &stream_inner.reset {
+                        stream.is_reset = Some(error.clone());
+                        stream.read_buffer = Vec::new();
                         return;
                     }
 
-                    let mut shall_return = false;
+                    let mut shall_return = stream_inner.update_read_buffer(
+                        &mut stream.read_buffer,
+                        stream.inner_expected_incoming_bytes,
+                        &mut stream.read_closed,
+                    );
+                    let resume_reading = stream_inner.update_read_window(
+                        stream.read_buffer.len(),
+                        stream.inner_expected_incoming_bytes,
+                    );
+                    shall_return |= mem::take(&mut stream_inner.writability_changed);
 
-                    // Move the buffers from `STATE` into `read_buffer`.
-                    if !stream_inner.messages_queue.is_empty() {
-                        stream
-                            .read_buffer
-                            .reserve(stream_inner.messages_queue_total_size);
+                    let listener =
+                        (!shall_return).then(|| stream_inner.something_happened.listen());
+                    (listener, resume_reading)
+                };
 
-                        while let Some(msg) = stream_inner.messages_queue.pop_front() {
-                            stream_inner.messages_queue_total_size -= msg.len();
-                            // TODO: could be optimized by reworking the bindings
-                            stream.read_buffer.extend_from_slice(&msg);
-                            if stream
-                                .inner_expected_incoming_bytes
-                                .map_or(false, |expected| expected <= stream.read_buffer.len())
-                            {
-                                shall_return = true;
-                                break;
-                            }
-                        }
-                    }
+                // `STATE` is unlocked at this point, as for the other calls into the host.
+                if resume_reading {
+                    bindings::stream_resume_reading(
+                        stream.connection_id,
+                        stream.stream_id.unwrap_or(0),
+                    );
+                }
 
-                    if stream_inner.writable_bytes_extra != 0 {
-                        // As documented, the number of writable bytes must never become
-                        // exceedingly large (a few megabytes). As such, this can't overflow
-                        // unless there is a bug on the JavaScript side.
-                        stream.writable_bytes += stream_inner.writable_bytes_extra;
-                        stream_inner.writable_bytes_extra = 0;
-                        shall_return = true;
-                    }
-
-                    if shall_return {
-                        return;
-                    }
-
-                    stream_inner.something_happened.listen()
+                let Some(listener) = listener else {
+                    return;
                 };
 
                 let timer_stop = async move {
@@ -676,25 +676,28 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
     ) -> Result<Self::ReadWriteAccess<'a>, Self::StreamErrorRef<'a>> {
         let stream = stream.get_mut();
 
-        if let Some(message) = &stream.is_reset {
-            return Err(StreamError {
-                message: message.clone(),
-            });
+        if let Some(error) = &stream.is_reset {
+            return Err(error.clone());
         }
 
+        let write_bytes_queueable = {
+            let mut lock = STATE.try_lock().unwrap();
+            let inner = lock
+                .streams
+                .get_mut(&(stream.connection_id, stream.stream_id))
+                .unwrap();
+            inner.writability_changed = false;
+            inner.writable_bytes
+        };
         Ok(ReadWriteAccess {
             read_write: read_write::ReadWrite {
                 now: Duration::from_micros(bindings::monotonic_clock_us()),
                 incoming_buffer: mem::take(&mut stream.read_buffer),
-                expected_incoming_bytes: Some(0),
+                expected_incoming_bytes: if stream.read_closed { None } else { Some(0) },
                 read_bytes: 0,
                 write_buffers: Vec::new(),
                 write_bytes_queued: 0,
-                write_bytes_queueable: if !stream.write_closed {
-                    Some(stream.writable_bytes)
-                } else {
-                    None
-                },
+                write_bytes_queueable,
                 wake_up_after: None,
             },
             stream,
@@ -730,13 +733,13 @@ impl<'a> Drop for ReadWriteAccess<'a> {
             .get_mut(&(self.stream.connection_id, self.stream.stream_id))
             .unwrap();
 
+        // After a read makes progress, enough bytes for the next read may already be buffered.
+        // A paused host reader won't deliver another network event to wake the protocol.
         if (self.read_write.read_bytes != 0
             && self
                 .read_write
                 .expected_incoming_bytes
-                .map_or(false, |expected| {
-                    expected >= self.read_write.incoming_buffer.len()
-                }))
+                .is_some_and(|expected| expected <= self.read_write.incoming_buffer.len()))
             || (self.read_write.write_bytes_queued != 0
                 && self.read_write.write_bytes_queueable.is_some())
         {
@@ -749,10 +752,21 @@ impl<'a> Drop for ReadWriteAccess<'a> {
             .map(Delay::new_at_monotonic_clock);
 
         self.stream.read_buffer = mem::take(&mut self.read_write.incoming_buffer);
+        // Only reclaim memory when most of the allocation is unused. Shrinking on every access
+        // would cause a reallocation and a copy each time more data arrives.
+        if self.stream.stream_id.is_some()
+            && self.stream.write_closable
+            && self.stream.read_buffer.capacity() / 2 > self.stream.read_buffer.len() + 64 * 1024
+        {
+            self.stream.read_buffer.shrink_to_fit();
+        }
 
         self.stream.inner_expected_incoming_bytes = self.read_write.expected_incoming_bytes;
 
-        if !self.read_write.write_buffers.is_empty() && stream_inner.reset.is_none() {
+        if !self.read_write.write_buffers.is_empty()
+            && stream_inner.reset.is_none()
+            && let Some(writable_bytes) = &mut stream_inner.writable_bytes
+        {
             let mut io_vectors = Vec::with_capacity(self.read_write.write_buffers.len());
             let mut total_length = 0;
 
@@ -764,8 +778,8 @@ impl<'a> Drop for ReadWriteAccess<'a> {
                 total_length += buffer.len();
             }
 
-            assert!(total_length <= self.stream.writable_bytes);
-            self.stream.writable_bytes -= total_length;
+            assert!(total_length <= *writable_bytes);
+            *writable_bytes -= total_length;
 
             // `unwrap()` is ok as there's no way that `buffer.len()` doesn't fit in a `u64`.
             TOTAL_BYTES_SENT.fetch_add(u64::try_from(total_length).unwrap(), Ordering::Relaxed);
@@ -780,15 +794,15 @@ impl<'a> Drop for ReadWriteAccess<'a> {
             self.read_write.write_buffers.clear();
         }
 
-        if self.read_write.write_bytes_queueable.is_none() && !self.stream.write_closed {
-            if stream_inner.reset.is_none() && self.stream.write_closable {
-                bindings::stream_send_close(
-                    self.stream.connection_id,
-                    self.stream.stream_id.unwrap_or(0),
-                );
-            }
-
-            self.stream.write_closed = true;
+        if self.read_write.write_bytes_queueable.is_none()
+            && stream_inner.writable_bytes.take().is_some()
+            && stream_inner.reset.is_none()
+            && self.stream.write_closable
+        {
+            bindings::stream_send_close(
+                self.stream.connection_id,
+                self.stream.stream_id.unwrap_or(0),
+            );
         }
     }
 }
@@ -797,13 +811,11 @@ pub(crate) struct StreamWrapper {
     connection_id: u32,
     stream_id: Option<u32>,
     read_buffer: Vec<u8>,
+    read_closed: bool,
     inner_expected_incoming_bytes: Option<usize>,
     /// `Some` if the remote has reset the stream and `update_stream` has since then been called.
-    /// Contains the error message.
-    is_reset: Option<String>,
-    writable_bytes: usize,
+    is_reset: Option<StreamError>,
     write_closable: bool,
-    write_closed: bool,
     /// The stream should wake up after this delay.
     when_wake_up: Option<Delay>,
 }
@@ -828,14 +840,12 @@ impl Drop for StreamWrapper {
                 debug_assert!(self.stream_id.is_none());
                 true
             }
-            ConnectionInner::MultiStreamWebRtc {
+            ConnectionInner::MultiStream {
                 connection_handles_alive,
-                ..
-            }
-            | ConnectionInner::MultiStreamUnknownHandshake {
-                connection_handles_alive,
+                inbound_webtransport_streams,
                 ..
             } => {
+                inbound_webtransport_streams.remove(&self.stream_id.unwrap());
                 if removed_stream.reset.is_none() {
                     bindings::connection_stream_reset(self.connection_id, self.stream_id.unwrap());
                 }
@@ -863,20 +873,44 @@ impl Drop for StreamWrapper {
 
 pub(crate) struct MultiStreamWrapper(u32);
 
+fn encode_webtransport_address(ip: IpAddr, port: u16, hashes: &[[u8; 32]]) -> Option<Vec<u8>> {
+    if hashes.is_empty() {
+        return None;
+    }
+    let count = u32::try_from(hashes.len()).ok()?;
+    Some(
+        iter::once(if ip.is_ipv4() { 20 } else { 21 })
+            .chain(port.to_be_bytes())
+            .chain(count.to_le_bytes())
+            .chain(hashes.iter().flatten().copied())
+            .chain(ip.to_string().bytes())
+            .collect(),
+    )
+}
+
 impl Drop for MultiStreamWrapper {
     fn drop(&mut self) {
         let mut lock = STATE.try_lock().unwrap();
 
         let connection = lock.connections.get_mut(&self.0).unwrap();
+        connection.accept_substreams = false;
+        let pending = match &mut connection.inner {
+            ConnectionInner::MultiStream {
+                opened_substreams_to_pick_up,
+                inbound_webtransport_streams,
+                ..
+            } => {
+                // This connection no longer accepts new streams.
+                inbound_webtransport_streams.clear();
+                mem::take(opened_substreams_to_pick_up)
+            }
+            _ => VecDeque::new(),
+        };
         let (remove_connection, reset_connection) = match &mut connection.inner {
             ConnectionInner::SingleStreamMsNoiseYamux { .. } => {
                 unreachable!()
             }
-            ConnectionInner::MultiStreamWebRtc {
-                connection_handles_alive,
-                ..
-            }
-            | ConnectionInner::MultiStreamUnknownHandshake {
+            ConnectionInner::MultiStream {
                 connection_handles_alive,
                 ..
             } => {
@@ -884,8 +918,18 @@ impl Drop for MultiStreamWrapper {
                 let v = *connection_handles_alive == 0;
                 (v, v)
             }
-            ConnectionInner::Reset { .. } => (true, false),
+            ConnectionInner::Reset {
+                connection_handles_alive,
+                ..
+            } => {
+                *connection_handles_alive -= 1;
+                (*connection_handles_alive == 0, false)
+            }
         };
+
+        remove_pending_streams(&mut lock.streams, self.0, pending, |stream_id| {
+            bindings::connection_stream_reset(self.0, stream_id);
+        });
 
         if remove_connection {
             lock.connections.remove(&self.0).unwrap();
@@ -896,10 +940,37 @@ impl Drop for MultiStreamWrapper {
     }
 }
 
+fn remove_pending_streams(
+    streams: &mut BTreeMap<(u32, Option<u32>), Stream>,
+    connection_id: u32,
+    pending: VecDeque<(u32, SubstreamDirection)>,
+    mut reset: impl FnMut(u32),
+) {
+    // Notify the host even when the connection is about to be dropped. Otherwise an
+    // unclaimed stream still looks live there and prevents graceful retirement of
+    // another stream's queued response and FIN.
+    for (stream_id, _) in pending {
+        if let Some(stream) = streams.remove(&(connection_id, Some(stream_id)))
+            && stream.reset.is_none()
+        {
+            reset(stream_id);
+        }
+    }
+}
+
 #[derive(Debug, derive_more::Display, derive_more::Error, Clone)]
 #[display("{message}")]
 pub(crate) struct StreamError {
     message: String,
+    code: Option<u32>,
+}
+
+impl smoldot_light::platform::StreamError for StreamError {
+    /// For WebTransport, this is the stream error code of `RESET_STREAM`. Some browsers don't
+    /// report it, in which case this returns `None`.
+    fn remote_reset_code(&self) -> Option<u32> {
+        self.code
+    }
 }
 
 static STATE: Mutex<NetworkState> = Mutex::new(NetworkState {
@@ -929,33 +1000,68 @@ struct NetworkState {
 }
 
 struct Connection {
+    /// Cleared when the connection handle is dropped, even if stream handles remain.
+    accept_substreams: bool,
+    /// Raw WebTransport streams support independent read and write FIN.
+    webtransport: bool,
     /// Type of connection and extra fields that depend on the type.
     inner: ConnectionInner,
     /// Event notified whenever one of the fields above is modified.
     something_happened: event_listener::Event,
 }
 
+impl Connection {
+    /// Reserves a slot for a peer-opened WebTransport stream and queues accepted streams
+    /// for the next call to `next_substream`.
+    fn queue_opened_substream(&mut self, stream_id: u32, direction: SubstreamDirection) -> bool {
+        // Stream handles can outlive the connection handle that accepts new streams.
+        if !self.accept_substreams {
+            return false;
+        }
+        let ConnectionInner::MultiStream {
+            opened_substreams_to_pick_up,
+            inbound_webtransport_streams,
+            handshake_info: Some(_),
+            ..
+        } = &mut self.inner
+        else {
+            unreachable!();
+        };
+        if self.webtransport && matches!(direction, SubstreamDirection::Inbound) {
+            if inbound_webtransport_streams.len() >= 64 {
+                return false;
+            }
+            inbound_webtransport_streams.insert(stream_id);
+        }
+        opened_substreams_to_pick_up.push_back((stream_id, direction));
+        self.something_happened.notify(usize::MAX);
+        true
+    }
+}
+
+fn initial_multistream_state(webtransport: bool) -> ConnectionInner {
+    ConnectionInner::MultiStream {
+        opened_substreams_to_pick_up: VecDeque::new(),
+        inbound_webtransport_streams: BTreeSet::new(),
+        connection_handles_alive: 1,
+        handshake_info: webtransport.then_some(MultiStreamHandshakeInfo::WebTransport),
+    }
+}
+
 enum ConnectionInner {
     SingleStreamMsNoiseYamux,
-    MultiStreamUnknownHandshake {
+    MultiStream {
         /// List of substreams that the host (i.e. JavaScript side) has reported have been opened,
         /// but that haven't been reported through
         /// [`smoldot_light::platform::PlatformRef::next_substream`] yet.
         opened_substreams_to_pick_up: VecDeque<(u32, SubstreamDirection)>,
+        /// Peer-opened WebTransport streams, including ones waiting to be picked up.
+        inbound_webtransport_streams: BTreeSet<u32>,
         /// Number of objects (connections and streams) in the [`PlatformRef`] API that reference
         /// this connection. If it switches from 1 to 0, the connection must be removed.
         connection_handles_alive: u32,
-    },
-    MultiStreamWebRtc {
-        /// List of substreams that the host (i.e. JavaScript side) has reported have been opened,
-        /// but that haven't been reported through
-        /// [`smoldot_light::platform::PlatformRef::next_substream`] yet.
-        opened_substreams_to_pick_up: VecDeque<(u32, SubstreamDirection)>,
-        /// Number of objects (connections and streams) in the [`PlatformRef`] API that reference
-        /// this connection. If it switches from 1 to 0, the connection must be removed.
-        connection_handles_alive: u32,
-        /// SHA256 hash of the TLS certificate used by the local node at the DTLS layer.
-        local_tls_certificate_sha256: [u8; 32],
+        /// `None` until the host provides the local WebRTC certificate hash.
+        handshake_info: Option<MultiStreamHandshakeInfo>,
     },
     /// [`bindings::connection_reset`] has been called
     Reset {
@@ -969,11 +1075,19 @@ enum ConnectionInner {
 }
 
 struct Stream {
-    /// `Some` if [`bindings::stream_reset`] has been called. Contains the error message.
-    reset: Option<String>,
-    /// Sum of the writable bytes reported through [`bindings::stream_writable_bytes`] that
-    /// haven't been processed yet in a call to `update_stream`.
-    writable_bytes_extra: usize,
+    /// Remote FIN received. Queued bytes remain readable before EOF.
+    read_closed: bool,
+    /// WebTransport only: the host has been asked to stop reading the stream until
+    /// [`bindings::stream_resume_reading`] is called.
+    read_paused: bool,
+    /// Byte allowance for the WebTransport queue after accounting for the wrapper's unread data.
+    queue_byte_limit: usize,
+    /// Error that reset the stream or its connection, if any.
+    reset: Option<StreamError>,
+    /// Remaining send credit. Either the protocol or a WebTransport `STOP_SENDING` can close it.
+    writable_bytes: Option<usize>,
+    /// Wakes the protocol when credit arrives or the peer closes the send half.
+    writability_changed: bool,
     /// List of messages received through [`bindings::stream_message`]. Must never contain
     /// empty messages.
     messages_queue: VecDeque<Box<[u8]>>,
@@ -984,41 +1098,138 @@ struct Stream {
     something_happened: event_listener::Event,
 }
 
+/// Size of the host's reads of a WebTransport stream, and so the largest message it delivers.
+const WEBTRANSPORT_MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+/// Pause threshold for unsolicited read-ahead, including unread bytes in the wrapper.
+/// The last read can cross the threshold. The protocol may request a larger frame.
+const WEBTRANSPORT_PAUSE_BYTES: usize = 64 * 1024;
+const WEBTRANSPORT_PAUSE_MESSAGES: usize = 64;
+
+impl Stream {
+    fn new() -> Self {
+        Self {
+            read_closed: false,
+            read_paused: false,
+            queue_byte_limit: WEBTRANSPORT_PAUSE_BYTES,
+            reset: None,
+            writable_bytes: Some(0),
+            writability_changed: false,
+            messages_queue: VecDeque::with_capacity(8),
+            messages_queue_total_size: 0,
+            something_happened: event_listener::Event::new(),
+        }
+    }
+
+    fn discard_received(&mut self) {
+        self.messages_queue = VecDeque::new();
+        self.messages_queue_total_size = 0;
+        // A reset stream is never read again.
+        self.read_paused = false;
+    }
+
+    fn webtransport_queue_full(&self) -> bool {
+        self.messages_queue_total_size >= self.queue_byte_limit
+            || self.messages_queue.len() >= WEBTRANSPORT_PAUSE_MESSAGES
+    }
+
+    /// Queues a received WebTransport message. Returns `true` if the host must stop reading.
+    fn queue_webtransport_message(&mut self, message: Box<[u8]>) -> bool {
+        self.messages_queue_total_size += message.len();
+        self.messages_queue.push_back(message);
+        self.read_paused = self.webtransport_queue_full();
+        self.read_paused
+    }
+
+    /// Moving bytes into the wrapper doesn't consume them. Allow enough room for an explicitly
+    /// requested frame, while applying the usual pause threshold to the queue.
+    /// Returns `true` if the host should resume a previously paused reader.
+    fn update_read_window(&mut self, buffered: usize, expected: Option<usize>) -> bool {
+        self.queue_byte_limit = WEBTRANSPORT_PAUSE_BYTES
+            .max(expected.unwrap_or(0))
+            .saturating_sub(buffered)
+            .min(WEBTRANSPORT_PAUSE_BYTES);
+        if !self.read_paused || self.webtransport_queue_full() {
+            return false;
+        }
+        self.read_paused = false;
+        true
+    }
+    fn update_read_buffer(
+        &mut self,
+        buffer: &mut Vec<u8>,
+        expected: Option<usize>,
+        closed: &mut bool,
+    ) -> bool {
+        let mut wake = false;
+        buffer.reserve(self.messages_queue_total_size);
+        while let Some(msg) = self.messages_queue.pop_front() {
+            self.messages_queue_total_size -= msg.len();
+            buffer.extend_from_slice(&msg);
+            if expected.is_some_and(|expected| expected <= buffer.len()) {
+                wake = true;
+                break;
+            }
+        }
+        // EOF must follow all queued data, even if the consumer requested fewer bytes.
+        if self.read_closed && self.messages_queue.is_empty() && !*closed {
+            *closed = true;
+            wake = true;
+        }
+        wake
+    }
+}
+
 pub(crate) fn connection_multi_stream_set_handshake_info(
     connection_id: u32,
     handshake_ty: Box<[u8]>,
 ) {
-    let (_, local_tls_certificate_sha256) = nom::Parser::parse(
-        &mut nom::sequence::preceded(
-            nom::bytes::streaming::tag::<_, _, nom::error::Error<&[u8]>>(&[0][..]),
-            nom::combinator::map(nom::bytes::streaming::take(32u32), |b| {
-                <&[u8; 32]>::try_from(b).unwrap()
-            }),
-        ),
-        &handshake_ty[..],
-    )
-    .expect("invalid handshake type provided to connection_multi_stream_set_handshake_info");
+    // On invalid metadata, the host is told to close the connection before it is marked as
+    // reset, so that it stops calling back into a connection that Rust no longer uses.
+    let Some(handshake_info) = decode_multistream_handshake_info(&handshake_ty) else {
+        bindings::reset_connection(connection_id);
+        connection_reset(
+            connection_id,
+            Box::from(&b"Invalid multistream metadata"[..]),
+        );
+        return;
+    };
 
     let mut lock = STATE.try_lock().unwrap();
     let connection = lock.connections.get_mut(&connection_id).unwrap();
-
-    let (opened_substreams_to_pick_up, connection_handles_alive) = match &mut connection.inner {
-        ConnectionInner::MultiStreamUnknownHandshake {
-            opened_substreams_to_pick_up,
-            connection_handles_alive,
-        } => (
-            mem::take(opened_substreams_to_pick_up),
-            *connection_handles_alive,
-        ),
-        _ => unreachable!(),
+    if connection.webtransport != matches!(handshake_info, MultiStreamHandshakeInfo::WebTransport) {
+        drop(lock);
+        bindings::reset_connection(connection_id);
+        connection_reset(
+            connection_id,
+            Box::from(&b"Mismatched multistream metadata"[..]),
+        );
+        return;
+    }
+    let ConnectionInner::MultiStream {
+        handshake_info: current,
+        ..
+    } = &mut connection.inner
+    else {
+        unreachable!();
     };
-
-    connection.inner = ConnectionInner::MultiStreamWebRtc {
-        opened_substreams_to_pick_up,
-        connection_handles_alive,
-        local_tls_certificate_sha256: *local_tls_certificate_sha256,
-    };
+    // WebTransport is initialized immediately; only WebRTC waits for host metadata.
+    if connection.webtransport {
+        return;
+    }
+    assert!(current.is_none());
+    *current = Some(handshake_info);
     connection.something_happened.notify(usize::MAX);
+}
+
+fn decode_multistream_handshake_info(bytes: &[u8]) -> Option<MultiStreamHandshakeInfo> {
+    match bytes {
+        [2] => Some(MultiStreamHandshakeInfo::WebTransport),
+        [0, hash @ ..] => Some(MultiStreamHandshakeInfo::WebRtc {
+            local_tls_certificate_sha256: hash.try_into().ok()?,
+        }),
+        _ => None,
+    }
 }
 
 pub(crate) fn stream_writable_bytes(connection_id: u32, stream_id: u32, bytes: u32) {
@@ -1029,8 +1240,7 @@ pub(crate) fn stream_writable_bytes(connection_id: u32, stream_id: u32, bytes: u
     // For single stream connections, the docs of this function mentions that `stream_id` can be
     // any value.
     let actual_stream_id = match connection.inner {
-        ConnectionInner::MultiStreamWebRtc { .. }
-        | ConnectionInner::MultiStreamUnknownHandshake { .. } => Some(stream_id),
+        ConnectionInner::MultiStream { .. } => Some(stream_id),
         ConnectionInner::SingleStreamMsNoiseYamux { .. } => None,
         ConnectionInner::Reset { .. } => unreachable!(),
     };
@@ -1043,20 +1253,39 @@ pub(crate) fn stream_writable_bytes(connection_id: u32, stream_id: u32, bytes: u
 
     // As documented, the number of writable bytes must never become exceedingly large (a few
     // megabytes). As such, this can't overflow unless there is a bug on the JavaScript side.
-    stream.writable_bytes_extra += usize::try_from(bytes).unwrap();
-    stream.something_happened.notify(usize::MAX);
+    if let Some(credit) = &mut stream.writable_bytes
+        && bytes != 0
+    {
+        *credit += usize::try_from(bytes).unwrap();
+        stream.writability_changed = true;
+        stream.something_happened.notify(usize::MAX);
+    }
 }
 
-pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u8]>) {
+pub(crate) fn stream_send_closed(connection_id: u32, stream_id: u32) {
+    let mut lock = STATE.try_lock().unwrap();
+    let stream = lock
+        .streams
+        .get_mut(&(connection_id, Some(stream_id)))
+        .unwrap();
+    if stream.writable_bytes.take().is_some() {
+        stream.writability_changed = true;
+        stream.something_happened.notify(usize::MAX);
+    }
+}
+
+/// Returns `true` if the host must stop reading the stream until
+/// [`bindings::stream_resume_reading`] is called. Only WebTransport streams are ever paused.
+pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u8]>) -> bool {
     let mut lock = STATE.try_lock().unwrap();
 
     let connection = lock.connections.get_mut(&connection_id).unwrap();
+    let webtransport = connection.webtransport;
 
     // For single stream connections, the docs of this function mentions that `stream_id` can be
     // any value.
     let actual_stream_id = match connection.inner {
-        ConnectionInner::MultiStreamWebRtc { .. }
-        | ConnectionInner::MultiStreamUnknownHandshake { .. } => Some(stream_id),
+        ConnectionInner::MultiStream { .. } => Some(stream_id),
         ConnectionInner::SingleStreamMsNoiseYamux { .. } => None,
         ConnectionInner::Reset { .. } => unreachable!(),
     };
@@ -1069,9 +1298,36 @@ pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u
 
     TOTAL_BYTES_RECEIVED.fetch_add(u64::try_from(message.len()).unwrap(), Ordering::Relaxed);
 
-    // Ignore empty message to avoid all sorts of problems.
+    // Only raw WebTransport reserves an empty message for a remote FIN.
     if message.is_empty() {
-        return;
+        if webtransport {
+            stream.read_closed = true;
+            stream.something_happened.notify(usize::MAX);
+        }
+        return false;
+    }
+
+    if webtransport {
+        if stream.read_closed {
+            return false;
+        }
+
+        // A host that stops reading when asked to never delivers more than one read past the
+        // pause threshold, so this only catches a host that ignores the pause.
+        if stream.read_paused || message.len() > WEBTRANSPORT_MAX_MESSAGE_BYTES {
+            stream.reset = Some(StreamError {
+                message: "WebTransport receive buffer limit exceeded".into(),
+                code: None,
+            });
+            stream.discard_received();
+            stream.something_happened.notify(usize::MAX);
+            bindings::connection_stream_reset(connection_id, stream_id);
+            return false;
+        }
+
+        let pause = stream.queue_webtransport_message(message);
+        stream.something_happened.notify(usize::MAX);
+        return pause;
     }
 
     // There is unfortunately no way to instruct the browser to back-pressure connections to
@@ -1098,51 +1354,34 @@ pub(crate) fn stream_message(connection_id: u32, stream_id: u32, message: Box<[u
     // See <https://github.com/smol-dot/smoldot/issues/109>.
     // TODO: do this properly eventually ^
     if stream.messages_queue_total_size >= 25 * 1024 * 1024 {
-        return;
+        return false;
     }
 
     stream.messages_queue_total_size += message.len();
     stream.messages_queue.push_back(message);
     stream.something_happened.notify(usize::MAX);
+    false
 }
 
 pub(crate) fn connection_stream_opened(connection_id: u32, stream_id: u32, outbound: u32) {
     let mut lock = STATE.try_lock().unwrap();
-    let lock = &mut *lock;
-
     let connection = lock.connections.get_mut(&connection_id).unwrap();
-    if let ConnectionInner::MultiStreamWebRtc {
-        opened_substreams_to_pick_up,
-        ..
-    } = &mut connection.inner
-    {
-        let _prev_value = lock.streams.insert(
-            (connection_id, Some(stream_id)),
-            Stream {
-                reset: None,
-                messages_queue: VecDeque::with_capacity(8),
-                messages_queue_total_size: 0,
-                something_happened: event_listener::Event::new(),
-                writable_bytes_extra: 0,
-            },
-        );
-
-        if _prev_value.is_some() {
-            panic!("same stream_id used multiple times in connection_stream_opened")
-        }
-
-        opened_substreams_to_pick_up.push_back((
-            stream_id,
-            if outbound != 0 {
-                SubstreamDirection::Outbound
-            } else {
-                SubstreamDirection::Inbound
-            },
-        ));
-
-        connection.something_happened.notify(usize::MAX);
+    let direction = if outbound == 0 {
+        SubstreamDirection::Inbound
     } else {
-        panic!()
+        SubstreamDirection::Outbound
+    };
+    if !connection.queue_opened_substream(stream_id, direction) {
+        drop(lock);
+        bindings::connection_stream_reset(connection_id, stream_id);
+        return;
+    }
+    if lock
+        .streams
+        .insert((connection_id, Some(stream_id)), Stream::new())
+        .is_some()
+    {
+        panic!("same stream_id used multiple times in connection_stream_opened")
     }
 }
 
@@ -1154,13 +1393,17 @@ pub(crate) fn connection_reset(connection_id: u32, message: Box<[u8]>) {
     let mut lock = STATE.try_lock().unwrap();
     let connection = lock.connections.get_mut(&connection_id).unwrap();
 
+    let pending = match &mut connection.inner {
+        ConnectionInner::MultiStream {
+            opened_substreams_to_pick_up,
+            ..
+        } => mem::take(opened_substreams_to_pick_up),
+        _ => VecDeque::new(),
+    };
+
     let connection_handles_alive = match &connection.inner {
         ConnectionInner::SingleStreamMsNoiseYamux { .. } => 1, // TODO: I believe that this is correct but a bit confusing; might be helpful to refactor with an enum or something
-        ConnectionInner::MultiStreamWebRtc {
-            connection_handles_alive,
-            ..
-        }
-        | ConnectionInner::MultiStreamUnknownHandshake {
+        ConnectionInner::MultiStream {
             connection_handles_alive,
             ..
         } => *connection_handles_alive,
@@ -1174,20 +1417,37 @@ pub(crate) fn connection_reset(connection_id: u32, message: Box<[u8]>) {
 
     connection.something_happened.notify(usize::MAX);
 
+    for (stream_id, _) in pending {
+        lock.streams.remove(&(connection_id, Some(stream_id)));
+    }
+
     for ((_, _), stream) in lock
         .streams
         .range_mut((connection_id, Some(u32::MIN))..=(connection_id, Some(u32::MAX)))
     {
-        stream.reset = Some(message.clone());
+        stream.reset.get_or_insert_with(|| StreamError {
+            message: message.clone(),
+            code: None,
+        });
+        stream.discard_received();
         stream.something_happened.notify(usize::MAX);
     }
     if let Some(stream) = lock.streams.get_mut(&(connection_id, None)) {
-        stream.reset = Some(message);
+        stream.reset.get_or_insert(StreamError {
+            message,
+            code: None,
+        });
+        stream.discard_received();
         stream.something_happened.notify(usize::MAX);
     }
 }
 
-pub(crate) fn stream_reset(connection_id: u32, stream_id: u32, message: Box<[u8]>) {
+pub(crate) fn stream_reset(
+    connection_id: u32,
+    stream_id: u32,
+    message: Box<[u8]>,
+    code: Option<u32>,
+) {
     let message: String = str::from_utf8(&message)
         .unwrap_or_else(|_| panic!("non-UTF-8 message"))
         .to_owned();
@@ -1199,6 +1459,325 @@ pub(crate) fn stream_reset(connection_id: u32, stream_id: u32, message: Box<[u8]
         .streams
         .get_mut(&(connection_id, Some(stream_id)))
         .unwrap();
-    stream.reset = Some(message);
+    stream.reset = Some(StreamError { message, code });
+    stream.discard_received();
     stream.something_happened.notify(usize::MAX);
+}
+
+#[cfg(test)]
+mod webtransport_tests {
+    use super::*;
+    use crate::bindings::test_host::{self, Call};
+    use alloc::vec;
+    use futures_util::FutureExt as _;
+    use smoldot_light::platform::PlatformRef as _;
+
+    fn open_test_stream(stream_id: u32) -> (MultiStreamWrapper, StreamWrapper) {
+        let mut state = STATE.try_lock().unwrap();
+        let id = state.next_connection_id;
+        state.next_connection_id += 1;
+        state.connections.insert(
+            id,
+            Connection {
+                accept_substreams: true,
+                webtransport: true,
+                inner: initial_multistream_state(true),
+                something_happened: event_listener::Event::new(),
+            },
+        );
+        drop(state);
+
+        let mut connection = MultiStreamWrapper(id);
+        connection_stream_opened(id, stream_id, 0);
+        let Some(Some((stream, SubstreamDirection::Inbound))) =
+            PLATFORM_REF.next_substream(&mut connection).now_or_never()
+        else {
+            panic!("expected the newly opened stream");
+        };
+        (connection, stream)
+    }
+
+    fn stream_update_ready(stream: &mut StreamWrapper) -> bool {
+        PLATFORM_REF
+            .wait_read_write_again(pin::Pin::new(stream))
+            .now_or_never()
+            .is_some()
+    }
+
+    #[test]
+    fn address_abi_vectors() {
+        // Keep these vectors in sync with javascript/test/webtransport.mjs.
+        for (ip, tag) in [("127.0.0.1", 20), ("::1", 21)] {
+            let encoded =
+                encode_webtransport_address(ip.parse().unwrap(), 40000, &[[7; 32], [9; 32]])
+                    .unwrap();
+            let mut expected = vec![tag, 0x9c, 0x40, 2, 0, 0, 0];
+            expected.extend([7; 32]);
+            expected.extend([9; 32]);
+            expected.extend(ip.bytes());
+            assert_eq!(encoded, expected);
+        }
+        assert!(encode_webtransport_address("::1".parse().unwrap(), 40000, &[]).is_none());
+    }
+
+    #[test]
+    fn handshake_info_abi_vectors() {
+        assert_eq!(
+            decode_multistream_handshake_info(&[2]),
+            Some(MultiStreamHandshakeInfo::WebTransport)
+        );
+        let mut rtc = vec![0];
+        rtc.extend([7; 32]);
+        assert_eq!(
+            decode_multistream_handshake_info(&rtc),
+            Some(MultiStreamHandshakeInfo::WebRtc {
+                local_tls_certificate_sha256: [7; 32],
+            })
+        );
+        for invalid in [vec![], vec![0], vec![1], vec![2, 0], vec![0; 34]] {
+            assert_eq!(decode_multistream_handshake_info(&invalid), None);
+        }
+    }
+
+    #[test]
+    fn buffered_bytes_precede_fin_and_fin_wakes_once() {
+        let mut stream = Stream {
+            read_closed: true,
+            writable_bytes: Some(42),
+            messages_queue: VecDeque::from([Box::from(&b"abc"[..]), Box::from(&b"def"[..])]),
+            messages_queue_total_size: 6,
+            ..Stream::new()
+        };
+        let mut buffer = Vec::new();
+        let mut eof = false;
+        assert!(stream.update_read_buffer(&mut buffer, Some(1), &mut eof));
+        assert_eq!(buffer, b"abc");
+        assert!(!eof);
+        assert!(stream.update_read_buffer(&mut buffer, Some(100), &mut eof));
+        assert_eq!(buffer, b"abcdef");
+        assert!(eof);
+        assert_eq!(stream.messages_queue_total_size, 0);
+        assert_eq!(stream.writable_bytes, Some(42));
+        assert!(stream.reset.is_none());
+        assert!(!stream.update_read_buffer(&mut buffer, Some(100), &mut eof));
+    }
+
+    fn full_read() -> Box<[u8]> {
+        vec![0; WEBTRANSPORT_MAX_MESSAGE_BYTES].into_boxed_slice()
+    }
+
+    #[test]
+    fn consuming_buffered_data_resumes_the_host_and_wakes_the_protocol_once() {
+        let _host = test_host::enter();
+        let stream_id = 7;
+        let (connection, mut stream) = open_test_stream(stream_id);
+        let id = connection.0;
+        let almost_full = vec![0; WEBTRANSPORT_PAUSE_BYTES - 1].into_boxed_slice();
+        assert!(!stream_message(id, stream_id, almost_full));
+        assert!(stream_update_ready(&mut stream));
+        assert!(stream_message(id, stream_id, Box::from(&[0][..])));
+        assert!(stream_update_ready(&mut stream));
+        assert!(test_host::take_calls().is_empty());
+
+        {
+            let mut io = PLATFORM_REF
+                .read_write_access(pin::Pin::new(&mut stream))
+                .unwrap();
+            assert_eq!(io.incoming_bytes_take_array::<1>().unwrap(), Some([0]));
+            io.expected_incoming_bytes = Some(4);
+        }
+        // The next four bytes are already buffered. Rust must wake without another host message.
+        assert!(stream_update_ready(&mut stream));
+        assert_eq!(
+            test_host::take_calls(),
+            [Call::ResumeReading(id, stream_id)]
+        );
+
+        {
+            let mut io = PLATFORM_REF
+                .read_write_access(pin::Pin::new(&mut stream))
+                .unwrap();
+            io.expected_incoming_bytes = Some(4);
+            io.close_write();
+        }
+        // Leaving those bytes untouched doesn't schedule another wake or another resume.
+        assert!(!stream_update_ready(&mut stream));
+        assert_eq!(test_host::take_calls(), [Call::CloseSend(id, stream_id)]);
+        drop(stream);
+        drop(connection);
+        assert_eq!(
+            test_host::take_calls(),
+            [Call::ResetStream(id, stream_id), Call::ResetConnection(id)]
+        );
+    }
+
+    #[test]
+    fn exceeding_the_receive_limit_resets_the_stream_once() {
+        let _host = test_host::enter();
+        let stream_id = 9;
+        for (pause_first, message) in [
+            (
+                false,
+                vec![0; WEBTRANSPORT_MAX_MESSAGE_BYTES + 1].into_boxed_slice(),
+            ),
+            (true, Box::from(&b"x"[..])),
+        ] {
+            let (connection, mut stream) = open_test_stream(stream_id);
+            let id = connection.0;
+            if pause_first {
+                assert!(stream_message(id, stream_id, full_read()));
+            }
+            assert!(!stream_message(id, stream_id, message));
+            assert_eq!(test_host::take_calls(), [Call::ResetStream(id, stream_id)]);
+
+            assert!(stream_update_ready(&mut stream));
+            let Err(error) = PLATFORM_REF.read_write_access(pin::Pin::new(&mut stream)) else {
+                panic!("expected a receive limit error");
+            };
+            assert_eq!(
+                error.to_string(),
+                "WebTransport receive buffer limit exceeded"
+            );
+            drop(stream);
+            drop(connection);
+            assert_eq!(test_host::take_calls(), [Call::ResetConnection(id)]);
+        }
+    }
+
+    #[test]
+    fn unread_wrapper_bytes_keep_the_reader_paused_until_consumed() {
+        let mut stream = Stream::new();
+        assert!(stream.queue_webtransport_message(full_read()));
+        assert!(!stream.update_read_window(0, Some(1)));
+
+        let mut buffer = Vec::new();
+        stream.update_read_buffer(&mut buffer, Some(1), &mut false);
+        assert_eq!(buffer.len(), WEBTRANSPORT_MAX_MESSAGE_BYTES);
+        // Polling for writes without consuming bytes leaves the window full.
+        assert!(!stream.update_read_window(buffer.len(), Some(0)));
+        stream.update_read_buffer(&mut buffer, Some(0), &mut false);
+        assert!(!stream.update_read_window(buffer.len(), Some(0)));
+
+        buffer.pop();
+        assert!(stream.update_read_window(buffer.len(), Some(0)));
+        assert!(!stream.update_read_window(buffer.len(), Some(0)));
+        assert!(stream.queue_webtransport_message(Box::from(&b"x"[..])));
+    }
+
+    #[test]
+    fn many_small_messages_pause_reading() {
+        let mut stream = Stream::new();
+        for _ in 1..WEBTRANSPORT_PAUSE_MESSAGES {
+            assert!(!stream.queue_webtransport_message(Box::from(&b"x"[..])));
+        }
+        assert!(stream.queue_webtransport_message(Box::from(&b"x"[..])));
+    }
+
+    #[test]
+    fn data_the_consumer_waits_for_never_holds_back_reading() {
+        // A consumer waiting for a frame larger than the pause threshold gets the whole queue
+        // on every update, so reading resumes until the frame is complete.
+        let frame = 5 * 1024 * 1024;
+        let mut stream = Stream::new();
+        let mut buffer = Vec::new();
+        while buffer.len() < frame {
+            while !stream.queue_webtransport_message(full_read()) {}
+            stream.update_read_buffer(&mut buffer, Some(frame), &mut false);
+            assert_eq!(
+                stream.update_read_window(buffer.len(), Some(frame)),
+                buffer.len() < frame
+            );
+        }
+    }
+
+    #[test]
+    fn discarding_received_data_frees_the_queue_without_resuming() {
+        let mut stream = Stream::new();
+        while !stream.queue_webtransport_message(full_read()) {}
+        stream.discard_received();
+        assert_eq!(stream.messages_queue_total_size, 0);
+        assert_eq!(stream.messages_queue.capacity(), 0);
+        assert!(!stream.update_read_window(0, Some(1)));
+    }
+
+    #[test]
+    fn removing_pending_streams_resets_only_live_unclaimed_streams() {
+        let _host = test_host::enter();
+        let (connection, claimed) = open_test_stream(3);
+        let id = connection.0;
+        connection_stream_opened(id, 1, 0);
+        connection_stream_opened(id, 2, 0);
+        stream_reset(id, 2, Box::from(&b"peer reset"[..]), None);
+        drop(connection);
+        assert_eq!(test_host::take_calls(), [Call::ResetStream(id, 1)]);
+        {
+            let state = STATE.try_lock().unwrap();
+            assert!(!state.streams.contains_key(&(id, Some(1))));
+            assert!(!state.streams.contains_key(&(id, Some(2))));
+            assert!(state.streams.contains_key(&(id, Some(3))));
+        }
+        drop(claimed);
+        assert_eq!(
+            test_host::take_calls(),
+            [Call::ResetStream(id, 3), Call::ResetConnection(id)]
+        );
+    }
+
+    #[test]
+    fn only_inbound_streams_use_the_inbound_allowance() {
+        let mut connection = Connection {
+            accept_substreams: true,
+            webtransport: true,
+            inner: initial_multistream_state(true),
+            something_happened: event_listener::Event::new(),
+        };
+        for id in 0..64 {
+            assert!(connection.queue_opened_substream(id, SubstreamDirection::Outbound));
+            assert!(connection.queue_opened_substream(64 + id, SubstreamDirection::Inbound));
+        }
+        assert!(!connection.queue_opened_substream(128, SubstreamDirection::Inbound));
+        assert!(connection.queue_opened_substream(129, SubstreamDirection::Outbound));
+    }
+
+    #[test]
+    fn stopping_the_send_half_preserves_a_later_receive_reset() {
+        let _host = test_host::enter();
+        for (stream_id, code) in [(1, Some(6)), (2, Some(u32::MAX)), (3, None)] {
+            let (connection, mut stream) = open_test_stream(stream_id);
+            let id = connection.0;
+            stream_writable_bytes(id, stream_id, 42);
+            assert!(stream_update_ready(&mut stream));
+            {
+                let io = PLATFORM_REF
+                    .read_write_access(pin::Pin::new(&mut stream))
+                    .unwrap();
+                assert_eq!(io.write_bytes_queueable, Some(42));
+            }
+            stream_send_closed(id, stream_id);
+            // An in-flight credit notification cannot reopen the send half.
+            stream_writable_bytes(id, stream_id, 1);
+            assert!(stream_update_ready(&mut stream));
+            {
+                let io = PLATFORM_REF
+                    .read_write_access(pin::Pin::new(&mut stream))
+                    .unwrap();
+                assert!(io.write_bytes_queueable.is_none());
+                assert!(io.expected_incoming_bytes.is_some());
+            }
+            stream_reset(id, stream_id, Box::from(&b"reset by peer"[..]), code);
+            connection_reset(id, Box::from(&b"session closed"[..]));
+            assert!(stream_update_ready(&mut stream));
+            let Err(error) = PLATFORM_REF.read_write_access(pin::Pin::new(&mut stream)) else {
+                panic!("expected the peer's stream reset");
+            };
+            assert_eq!(error.to_string(), "reset by peer");
+            assert_eq!(
+                smoldot_light::platform::StreamError::remote_reset_code(&error),
+                code
+            );
+            drop(stream);
+            drop(connection);
+            assert!(test_host::take_calls().is_empty());
+        }
+    }
 }

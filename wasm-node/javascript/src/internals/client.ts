@@ -53,7 +53,7 @@ export interface PlatformBindings {
  * - `Reset`
  *
  * When in the `Open` state, the connection can transition to the `Reset` state if the remote
- * closes the connection or refuses the connection altogether. When that happens, `config.onReset`
+ * closes the connection or refuses the connection altogether. When that happens, `config.onConnectionReset`
  * is called. Once in the `Reset` state, the connection cannot transition back to `Open`.
  *
  * When in the `Open` state, the connection can receive messages. When a message is received,
@@ -69,14 +69,20 @@ export interface Connection {
      * If the connection is of type "multi-stream", a `streamId` can be provided, in which case
      * only the given substream is shut down.
      *
-     * The `config.onReset` or `config.onStreamReset` callbacks are **not** called.
+     * The `config.onConnectionReset` or `config.onStreamReset` callbacks are **not** called.
      *
      * The transition is performed in the background.
      * If the whole connection is to be shut down, none of the callbacks passed to the `Config`
      * must be called again. If only a substream is shut down, the `onStreamReset` and `onMessage`
      * callbacks must not be called again with that substream.
+     *
+     * For WebTransport, a stream whose remote FIN has been received and whose sending side has
+     * been closed with `closeSend` keeps sending its queued writes, within the transport's drain
+     * budget and timeout. On a final connection drop, passing `drainRetiredStreams` lets those
+     * streams finish and returns a promise until the session closes. A shutdown or panic calls
+     * `reset()` to abort immediately, including any drain already in progress.
      */
-    reset(streamId?: number): void;
+    reset(streamId?: number, drainRetiredStreams?: boolean): void | Promise<void>;
 
     /**
      * Queues data to be sent on the given connection.
@@ -132,7 +138,7 @@ export interface Connection {
  */
 export interface ConnectionConfig {
     /**
-     * Parsed multiaddress, as returned by the `parseMultiaddr` function.
+     * Connection address decoded from the Wasm bindings.
      */
     address: instance.ParsedMultiaddr,
 
@@ -144,17 +150,12 @@ export interface ConnectionConfig {
      *
      * Must only be called once per connection.
      */
-    onMultistreamHandshakeInfo: (info:
-        {
-            handshake: 'webrtc',
-            localTlsCertificateSha256: Uint8Array,
-        }
-    ) => void;
+    onMultistreamHandshakeInfo: (info: instance.MultistreamHandshakeInfo) => void;
 
     /**
      * Callback called when the connection transitions to the `Reset` state.
      *
-     * It it **not** called if `Connection.reset` is manually called by the API user.
+     * It is **not** called if `Connection.reset` is manually called by the API user.
      */
     onConnectionReset: (message: string) => void;
 
@@ -163,16 +164,25 @@ export interface ConnectionConfig {
      *
      * This function must only be called for connections of type "multi-stream".
      */
-    onStreamOpened: (streamId: number, direction: 'inbound' | 'outbound') => void;
+    onStreamOpened: (streamId: number, direction: 'inbound' | 'outbound') => void | Promise<void>;
 
     /**
      * Callback called when a stream transitions to the `Reset` state.
      *
-     * It it **not** called if `Connection.resetStream` is manually called by the API user.
+     * It is **not** called if {@link Connection.reset} is called by the API user.
      *
      * This function must only be called for connections of type "multi-stream".
+     *
+     * `code` is the application error code with which the remote reset the stream, if the
+     * platform reports one (WebTransport's `streamErrorCode`). It is an integer between 0 and
+     * 2^32 - 1, or `undefined`.
+     *
+     * A WebTransport `STOP_SENDING` is reported through {@link ConnectionConfig.onStreamSendClosed}.
      */
-    onStreamReset: (streamId: number, message: string) => void;
+    onStreamReset: (streamId: number, message: string, code?: number) => void | Promise<void>;
+
+    /** The WebTransport peer stopped receiving. Revokes all send credit on this stream. */
+    onStreamSendClosed: (streamId: number) => void;
 
     /**
      * Callback called when some data sent using {@link Connection.send} has effectively been
@@ -192,13 +202,20 @@ export interface ConnectionConfig {
 
     /**
      * Callback called when a message sent by the remote has been received.
+     * On WebTransport only, an empty message means remote FIN, after all preceding
+     * bytes. The sending half remains open; empty nonterminal chunks are not reported.
      *
      * Can only happen while the connection is in the `Open` state.
      *
      * The `streamId` parameter must be provided if and only if the connection is of type
      * "multi-stream".
+     *
+     * If a promise is returned, the connection must not report another message on the same
+     * stream before it resolves. This is how smoldot slows down a remote that sends faster
+     * than it is consumed. Once the call has returned and its promise resolved, `message` isn't
+     * used anymore, so its memory can be reused.
      */
-    onMessage: (message: Uint8Array, streamId?: number) => void;
+    onMessage: (message: Uint8Array, streamId?: number) => void | Promise<void>;
 }
 
 // This function is similar to the `start` function found in `index.ts`, except with an extra
@@ -244,6 +261,8 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
         chainIds: WeakMap<Chain, number>,
         // List of all active connections. Keys are IDs assigned by the instance.
         connections: Map<number, Connection>,
+        // WebTransport sessions still writing after the instance dropped its last handle.
+        drainingConnections: Set<Connection>,
         // FIFO queue. When `addChain` is called, an entry is added to this queue. When the
         // instance notifies that a chainId has been allocated, an entry is popped.
         addChainIdAllocations: Array<(outcome: { success: true, chainId: number } | { success: false, error: string }) => void>,
@@ -262,10 +281,18 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
         instance: { status: "not-created" },
         chainIds: new WeakMap(),
         connections: new Map(),
+        drainingConnections: new Set(),
         addChainIdAllocations: [],
         addChainResults: new Map(),
         onExecutorShutdownOrWasmPanic: () => { },
         chains: new Map(),
+    };
+
+    const resetAllConnections = () => {
+        state.connections.forEach(connection => connection.reset());
+        state.connections.clear();
+        state.drainingConnections.forEach(connection => connection.reset());
+        state.drainingConnections.clear();
     };
 
     // Callback called during the execution of the instance.
@@ -285,8 +312,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
                     error: new CrashError(event.message),
                 }
 
-                state.connections.forEach((connec) => connec.reset());
-                state.connections.clear();
+                resetAllConnections();
 
                 for (const addChainResult of state.addChainIdAllocations) {
                     addChainResult({ success: false, error: "Smoldot has crashed" });
@@ -359,12 +385,12 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
                     onMessage(message, streamId) {
                         if (state.instance.status !== "ready")
                             throw new Error();
-                        state.instance.instance.streamMessage(connectionId, message, streamId);
+                        return state.instance.instance.streamMessage(connectionId, message, streamId);
                     },
                     onStreamOpened(streamId, direction) {
                         if (state.instance.status !== "ready")
                             throw new Error();
-                        state.instance.instance.streamOpened(connectionId, streamId, direction);
+                        return state.instance.instance.streamOpened(connectionId, streamId, direction);
                     },
                     onMultistreamHandshakeInfo(info) {
                         if (state.instance.status !== "ready")
@@ -376,18 +402,27 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
                             throw new Error();
                         state.instance.instance.streamWritableBytes(connectionId, numExtra, streamId);
                     },
-                    onStreamReset(streamId, message) {
+                    onStreamSendClosed(streamId) {
                         if (state.instance.status !== "ready")
                             throw new Error();
-                        state.instance.instance.streamReset(connectionId, streamId, message);
+                        state.instance.instance.streamSendClosed(connectionId, streamId);
+                    },
+                    onStreamReset(streamId, message, code) {
+                        if (state.instance.status !== "ready")
+                            throw new Error();
+                        return state.instance.instance.streamReset(connectionId, streamId, message, code);
                     },
                 }));
                 break;
             }
             case "connection-reset": {
                 const connection = state.connections.get(event.connectionId)!;
-                connection.reset();
                 state.connections.delete(event.connectionId);
+                const drained = connection.reset(undefined, true);
+                if (drained) {
+                    state.drainingConnections.add(connection);
+                    void drained.then(() => state.drainingConnections.delete(connection));
+                }
                 break;
             }
             case "connection-stream-open": {
@@ -426,6 +461,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
                         forbidNonLocalWs: options.forbidNonLocalWs || false,
                         forbidWss: options.forbidWss || false,
                         forbidWebRtc: options.forbidWebRtc || false,
+                        forbidWebTransport: options.forbidWebTransport || false,
                         maxLogLevel: options.maxLogLevel || 3,
                         cpuRateLimit,
                         envVars: [],
@@ -454,6 +490,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
                 forbidNonLocalWs: options.forbidNonLocalWs || false,
                 forbidWss: options.forbidWss || false,
                 forbidWebRtc: options.forbidWebRtc || false,
+                forbidWebTransport: options.forbidWebTransport || false,
                 maxLogLevel: options.maxLogLevel || 3,
                 cpuRateLimit,
                 portToServer: portToWorker,
@@ -673,8 +710,7 @@ export function start(options: ClientOptions, wasmModule: SmoldotBytecode | Prom
             // the error.
             if (state.instance.status === "ready")
                 state.instance = { status: "destroyed", error: new AlreadyDestroyedError() };
-            state.connections.forEach((connec) => connec.reset());
-            state.connections.clear();
+            resetAllConnections();
             for (const addChainResult of state.addChainIdAllocations) {
                 addChainResult({ success: false, error: "Client.terminate() has been called" });
             }
