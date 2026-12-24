@@ -363,6 +363,7 @@ impl<TPlat: PlatformRef> SyncService<TPlat> {
         total_attempts: u32,
         timeout_per_request: Duration,
         _max_parallel: NonZero<u32>,
+        validate: impl Fn(&codec::BlockData) -> bool,
     ) -> Result<codec::BlockData, ()> {
         // TODO: better error?
         let request_config = codec::BlocksRequestConfig {
@@ -374,34 +375,31 @@ impl<TPlat: PlatformRef> SyncService<TPlat> {
 
         // TODO: handle max_parallel
         // TODO: better peers selection ; don't just take the first 3
-        for target in self
+        let peers = self
             .peers_assumed_know_blocks(block_number, &hash)
             .await
-            .take(usize::try_from(total_attempts).unwrap_or(usize::MAX))
-        {
-            let mut result = match self
-                .network_service
-                .clone()
-                .blocks_request(target.clone(), request_config.clone(), timeout_per_request)
-                .await
-            {
-                Ok(b) if !b.is_empty() => b,
-                Ok(_) | Err(_) => {
-                    self.network_service
-                        .ban_and_disconnect(
-                            target,
-                            network_service::BanSeverity::Low,
-                            network_service::BanReason::BlocksRequestFailed,
-                        )
-                        .await;
-                    continue;
-                }
-            };
+            .take(usize::try_from(total_attempts).unwrap_or(usize::MAX));
 
-            return Ok(result.remove(0));
-        }
-
-        Err(())
+        try_block_query(
+            peers,
+            true,
+            |target| {
+                self.network_service.clone().blocks_request(
+                    target,
+                    request_config.clone(),
+                    timeout_per_request,
+                )
+            },
+            |target| {
+                self.network_service.ban_and_disconnect(
+                    target,
+                    network_service::BanSeverity::Low,
+                    network_service::BanReason::BlocksRequestFailed,
+                )
+            },
+            validate,
+        )
+        .await
     }
 
     // TODO: doc; explain the guarantees
@@ -412,6 +410,7 @@ impl<TPlat: PlatformRef> SyncService<TPlat> {
         total_attempts: u32,
         timeout_per_request: Duration,
         _max_parallel: NonZero<u32>,
+        validate: impl Fn(&codec::BlockData) -> bool,
     ) -> Result<codec::BlockData, ()> {
         // TODO: better error?
         let request_config = codec::BlocksRequestConfig {
@@ -423,31 +422,36 @@ impl<TPlat: PlatformRef> SyncService<TPlat> {
 
         // TODO: handle max_parallel
         // TODO: better peers selection ; don't just take the first
-        for target in self
+        let peers = self
             .network_service
             .peers_list()
             .await
-            .take(usize::try_from(total_attempts).unwrap_or(usize::MAX))
-        {
-            let mut result = match self
-                .network_service
-                .clone()
-                .blocks_request(target, request_config.clone(), timeout_per_request)
-                .await
-            {
-                Ok(b) if !b.is_empty() => b,
-                Ok(_) | Err(_) => {
-                    // Because we have no idea whether the block is canonical, it might be
-                    // totally legitimate for the peer to refuse the request. For this reason,
-                    // we don't ban it.
-                    continue;
-                }
-            };
+            .take(usize::try_from(total_attempts).unwrap_or(usize::MAX));
 
-            return Ok(result.remove(0));
-        }
-
-        Err(())
+        // Because we have no idea whether the block is canonical, it might be
+        // totally legitimate for the peer to refuse the request. For this reason,
+        // we don't ban on an empty reply or transport error, only when a non-empty
+        // reply fails validation.
+        try_block_query(
+            peers,
+            false,
+            |target| {
+                self.network_service.clone().blocks_request(
+                    target,
+                    request_config.clone(),
+                    timeout_per_request,
+                )
+            },
+            |target| {
+                self.network_service.ban_and_disconnect(
+                    target,
+                    network_service::BanSeverity::Low,
+                    network_service::BanReason::BlocksRequestFailed,
+                )
+            },
+            validate,
+        )
+        .await
     }
 
     /// Performs one or more storage proof requests in order to fulfill the `requests` passed as
@@ -1477,4 +1481,122 @@ enum ToBackground {
     SubscribeSyncStatus {
         send_back: oneshot::Sender<async_channel::Receiver<SyncStatus>>,
     },
+}
+
+async fn try_block_query<TPeer, E, ReqFut, BanFut>(
+    peers: impl IntoIterator<Item = TPeer>,
+    ban_on_empty_or_error: bool,
+    mut request: impl FnMut(TPeer) -> ReqFut,
+    mut ban: impl FnMut(TPeer) -> BanFut,
+    validate: impl Fn(&codec::BlockData) -> bool,
+) -> Result<codec::BlockData, ()>
+where
+    TPeer: Clone,
+    ReqFut: core::future::Future<Output = Result<Vec<codec::BlockData>, E>>,
+    BanFut: core::future::Future<Output = ()>,
+{
+    for target in peers {
+        let mut result = match request(target.clone()).await {
+            Ok(b) if !b.is_empty() => b,
+            Ok(_) | Err(_) => {
+                if ban_on_empty_or_error {
+                    ban(target).await;
+                }
+                continue;
+            }
+        };
+
+        let block = result.remove(0);
+        if !validate(&block) {
+            ban(target).await;
+            continue;
+        }
+
+        return Ok(block);
+    }
+
+    Err(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::RefCell;
+
+    fn block_with_body(byte: u8) -> codec::BlockData {
+        codec::BlockData {
+            hash: [byte; 32],
+            header: None,
+            body: Some(alloc::vec![alloc::vec![byte]]),
+            justifications: None,
+        }
+    }
+
+    #[test]
+    fn try_block_query_bans_invalid_reply_and_retries_next_peer() {
+        let banned = RefCell::new(Vec::new());
+        let result = futures_lite::future::block_on(try_block_query(
+            [1u8, 2u8],
+            true,
+            |peer| {
+                let reply: Result<Vec<codec::BlockData>, ()> =
+                    Ok(alloc::vec![block_with_body(peer)]);
+                async move { reply }
+            },
+            |peer| {
+                banned.borrow_mut().push(peer);
+                async {}
+            },
+            |block| block.hash == [2u8; 32],
+        ));
+
+        assert_eq!(result.unwrap().hash, [2u8; 32]);
+        assert_eq!(banned.into_inner(), alloc::vec![1u8]);
+    }
+
+    #[test]
+    fn try_block_query_unknown_number_bans_only_invalid_non_empty_reply() {
+        let banned = RefCell::new(Vec::new());
+        let result = futures_lite::future::block_on(try_block_query(
+            [1u8, 2u8, 3u8],
+            false,
+            |peer| {
+                let reply: Result<Vec<codec::BlockData>, ()> = match peer {
+                    1 => Ok(Vec::new()),
+                    _ => Ok(alloc::vec![block_with_body(peer)]),
+                };
+                async move { reply }
+            },
+            |peer| {
+                banned.borrow_mut().push(peer);
+                async {}
+            },
+            |block| block.hash == [3u8; 32],
+        ));
+
+        assert_eq!(result.unwrap().hash, [3u8; 32]);
+        assert_eq!(banned.into_inner(), alloc::vec![2u8]);
+    }
+
+    #[test]
+    fn try_block_query_returns_err_when_all_peers_return_invalid_blocks() {
+        let banned = RefCell::new(Vec::new());
+        let result = futures_lite::future::block_on(try_block_query(
+            [1u8, 2u8],
+            true,
+            |peer| {
+                let reply: Result<Vec<codec::BlockData>, ()> =
+                    Ok(alloc::vec![block_with_body(peer)]);
+                async move { reply }
+            },
+            |peer| {
+                banned.borrow_mut().push(peer);
+                async {}
+            },
+            |_| false,
+        ));
+
+        assert!(result.is_err());
+        assert_eq!(banned.into_inner(), alloc::vec![1u8, 2u8]);
+    }
 }
