@@ -749,6 +749,7 @@ async fn background_task<TPlat: PlatformRef>(
                         3,
                         Duration::from_secs(8),
                         NonZero::<u32>::new(3).unwrap(),
+                        |block| block.body.is_some(),
                     );
 
                     Box::pin(async move {

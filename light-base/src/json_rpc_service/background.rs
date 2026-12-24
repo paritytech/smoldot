@@ -2216,6 +2216,11 @@ pub(super) async fn run<TPlat: PlatformRef>(
                             3,
                             Duration::from_secs(20),
                             NonZero::<u32>::new(2).unwrap(),
+                            move |block| {
+                                block.body.as_ref().is_some_and(|body| {
+                                    header::extrinsics_root(body) == extrinsics_root
+                                })
+                            },
                         );
 
                         // Allocate an operation ID, update the local state, and notify the
@@ -3529,7 +3534,20 @@ pub(super) async fn run<TPlat: PlatformRef>(
                 // Block bodies and headers aren't stored locally. Ask the network.
                 me.background_tasks.push({
                     let sync_service = me.sync_service.clone();
+                    let block_number_bytes = sync_service.block_number_bytes();
                     let request_id_json = request_id_json.to_owned();
+                    let validate_block = move |block: &codec::BlockData| {
+                        let (Some(header), Some(body)) = (&block.header, &block.body) else {
+                            return false;
+                        };
+                        if header::hash_from_scale_encoded_header(header) != block_hash {
+                            return false;
+                        }
+                        let Ok(decoded) = header::decode(header, block_number_bytes) else {
+                            return false;
+                        };
+                        header::extrinsics_root(body) == *decoded.extrinsics_root
+                    };
                     Box::pin(async move {
                         let result = if let Some(block_number) = block_number {
                             sync_service
@@ -3544,6 +3562,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
                                     3,
                                     Duration::from_secs(8),
                                     NonZero::<u32>::new(1).unwrap(),
+                                    validate_block,
                                 )
                                 .await
                         } else {
@@ -3558,6 +3577,7 @@ pub(super) async fn run<TPlat: PlatformRef>(
                                     3,
                                     Duration::from_secs(8),
                                     NonZero::<u32>::new(1).unwrap(),
+                                    validate_block,
                                 )
                                 .await
                         };
@@ -3663,6 +3683,12 @@ pub(super) async fn run<TPlat: PlatformRef>(
                                     3,
                                     Duration::from_secs(5),
                                     NonZero::<u32>::new(1).unwrap_or_else(|| unreachable!()),
+                                    move |block| {
+                                        block.header.as_ref().is_some_and(|scale_header| {
+                                            header::hash_from_scale_encoded_header(scale_header)
+                                                == block_hash
+                                        })
+                                    },
                                 );
                             let block_number_bytes = me.runtime_service.block_number_bytes();
                             Box::pin(async move {
@@ -4928,7 +4954,6 @@ pub(super) async fn run<TPlat: PlatformRef>(
                 subscription_info.available_operation_slots += operation_info.occupied_slots;
 
                 // We must check whether the body is present in the response and valid.
-                // TODO: should try the request again with a different peer instead of failing immediately
                 let body = match result {
                     Ok(result) => {
                         if let Some(body) = result.body {
@@ -5978,7 +6003,6 @@ pub(super) async fn run<TPlat: PlatformRef>(
                 // A network request necessary to fulfill `chain_getBlock` has finished.
 
                 // Check whether the header and body are present and valid.
-                // TODO: try the request again with a different peerin case the response is invalid, instead of returning null
                 if let Ok(block) = &result {
                     if let (Some(header), Some(body)) = (&block.header, &block.body) {
                         if header::hash_from_scale_encoded_header(header) == expected_block_hash {
