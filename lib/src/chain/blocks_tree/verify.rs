@@ -154,7 +154,9 @@ impl<T> NonFinalizedTree<T> {
                     },
                     (
                         FinalizedConsensus::Babe {
-                            slots_per_epoch, ..
+                            slots_per_epoch,
+                            slot_duration,
+                            ..
                         },
                         Some(BlockConsensus::Babe {
                             current_epoch,
@@ -164,6 +166,7 @@ impl<T> NonFinalizedTree<T> {
                         parent_block_epoch: current_epoch.as_ref().map(|v| (&**v).into()),
                         parent_block_next_epoch: (&**next_epoch).into(),
                         slots_per_epoch: *slots_per_epoch,
+                        slot_duration: *slot_duration,
                         now_from_unix_epoch,
                     },
                     (FinalizedConsensus::Unknown, None) => {

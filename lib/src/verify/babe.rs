@@ -133,6 +133,9 @@ use crate::{chain::chain_information, header};
 
 use core::{num::NonZero, time::Duration};
 
+/// Clock drift allowed between the local node and the block author. Same value as Aura.
+const FUTURE_SLOT_TOLERANCE: Duration = Duration::from_secs(30);
+
 /// Configuration for [`verify_header`].
 pub struct VerifyConfig<'a> {
     /// Header of the block to verify.
@@ -150,11 +153,15 @@ pub struct VerifyConfig<'a> {
 
     /// Time elapsed since [the Unix Epoch](https://en.wikipedia.org/wiki/Unix_time) (i.e.
     /// 00:00:00 UTC on 1 January 1970), ignoring leap seconds.
-    // TODO: unused, should check against a block's slot
     pub now_from_unix_epoch: Duration,
 
     /// Number of slots per epoch in the Babe configuration.
     pub slots_per_epoch: NonZero<u64>,
+
+    /// Duration of a slot in milliseconds, as found in the Babe configuration.
+    ///
+    /// If `None`, the block's slot isn't checked against [`VerifyConfig::now_from_unix_epoch`].
+    pub slot_duration: Option<NonZero<u64>>,
 
     /// Epoch the parent block belongs to. Must be `None` if and only if the parent block's number
     /// is 0, as block #0 doesn't belong to any epoch.
@@ -203,6 +210,8 @@ pub enum VerifyError {
     ParentIsntBabeConsensus,
     /// Slot number must be strictly increasing between a parent and its child.
     SlotNumberNotIncreasing,
+    /// Slot number of the block is too far in the future compared to the current time.
+    TooFarInFuture,
     /// Block contains an epoch change digest log, but no epoch change is to be performed.
     UnexpectedEpochChangeLog,
     /// Block is the first block after a new epoch, but it is missing an epoch change digest log.
@@ -288,6 +297,17 @@ pub fn verify_header(config: VerifyConfig) -> Result<VerifySuccess, VerifyError>
     } else {
         None
     };
+
+    if let Some(slot_duration) = config.slot_duration {
+        let max_allowed_slot = u64::try_from(
+            (config.now_from_unix_epoch + FUTURE_SLOT_TOLERANCE).as_millis()
+                / u128::from(slot_duration.get()),
+        )
+        .unwrap_or(u64::MAX);
+        if slot_number > max_allowed_slot {
+            return Err(VerifyError::TooFarInFuture);
+        }
+    }
 
     // Verify consistency of the configuration.
     if let Some(curr) = &config.parent_block_epoch {
@@ -642,5 +662,86 @@ mod tests {
             ),
             72686664904329579129208832u128
         );
+    }
+
+    fn verify_with_clock(
+        slot_number: u64,
+        now_from_unix_epoch: core::time::Duration,
+        slot_duration: Option<core::num::NonZero<u64>>,
+    ) -> Result<super::VerifySuccess, super::VerifyError> {
+        use crate::{chain::chain_information, header};
+
+        let parent_digest = header::Digest::from(header::DigestRef::empty());
+        let parent = header::Header {
+            parent_hash: [0; 32],
+            number: 0,
+            state_root: [0; 32],
+            extrinsics_root: [0; 32],
+            digest: parent_digest,
+        };
+        let digest_items = [
+            header::DigestItem::BabePreDigest(header::BabePreDigest::SecondaryPlain(
+                header::BabeSecondaryPlainPreDigest {
+                    authority_index: 0,
+                    slot_number,
+                },
+            )),
+            header::DigestItem::BabeSeal([0; 64]),
+        ];
+        let block = header::HeaderRef {
+            parent_hash: &parent.hash(4),
+            number: 1,
+            state_root: &[0; 32],
+            extrinsics_root: &[0; 32],
+            digest: header::DigestRef::from_slice(&digest_items).unwrap(),
+        };
+        let next_epoch = chain_information::BabeEpochInformation {
+            epoch_index: 0,
+            start_slot_number: None,
+            authorities: vec![header::BabeAuthority {
+                public_key: [0; 32],
+                weight: 1,
+            }],
+            randomness: [0; 32],
+            c: (1, 4),
+            allowed_slots: header::BabeAllowedSlots::PrimaryAndSecondaryPlainSlots,
+        };
+
+        super::verify_header(super::VerifyConfig {
+            header: block,
+            block_number_bytes: 4,
+            parent_block_header: (&parent).into(),
+            now_from_unix_epoch,
+            slots_per_epoch: core::num::NonZero::new(600).unwrap(),
+            slot_duration,
+            parent_block_epoch: None,
+            parent_block_next_epoch: (&next_epoch).into(),
+        })
+    }
+
+    #[test]
+    fn future_slot_rejected() {
+        use core::{num::NonZero, time::Duration};
+
+        let slot_duration = NonZero::new(6000);
+        let slot = 1_000_000;
+        let slot_start = Duration::from_millis(slot * 6000);
+
+        assert!(matches!(
+            verify_with_clock(slot, slot_start - Duration::from_secs(31), slot_duration),
+            Err(super::VerifyError::TooFarInFuture)
+        ));
+        assert!(matches!(
+            verify_with_clock(slot, slot_start - Duration::from_secs(30), slot_duration),
+            Err(super::VerifyError::MissingEpochChangeLog)
+        ));
+        assert!(matches!(
+            verify_with_clock(slot, slot_start, slot_duration),
+            Err(super::VerifyError::MissingEpochChangeLog)
+        ));
+        assert!(matches!(
+            verify_with_clock(slot, Duration::ZERO, None),
+            Err(super::VerifyError::MissingEpochChangeLog)
+        ));
     }
 }
