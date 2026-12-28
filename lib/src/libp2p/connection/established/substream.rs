@@ -41,6 +41,9 @@ use core::{
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct RequestTimeout {
     /// Maximum duration without any progress in the response.
+    ///
+    /// On a single-stream connection, progress is only noticed when this duration elapses. A
+    /// stalled response thus fails between one and two times this duration after its last bytes.
     pub idle: Duration,
     /// Maximum duration of the whole request, even if the response is still progressing.
     pub total: Duration,
