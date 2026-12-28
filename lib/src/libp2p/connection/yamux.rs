@@ -1131,7 +1131,6 @@ where
                                         remote_write_closed,
                                         remote_allowed_window,
                                         remote_syn_acked,
-                                        substreams_wake_up_key,
                                         ..
                                     },
                                 ..
@@ -1148,39 +1147,17 @@ where
                                     return Err(Error::WriteAfterFin);
                                 }
 
-                                if fin {
-                                    *remote_write_closed = true;
-
-                                    // No need to send window frames anymore if the remote has
-                                    // sent a FIN.
-                                    self.inner.window_frames_to_send.remove(&stream_id);
-
-                                    // Wake up the substream.
-                                    match substreams_wake_up_key {
-                                        Some(Some(when)) if *when <= outer_read_write.now => {}
-                                        Some(None) => {}
-                                        Some(Some(when)) => {
-                                            let _was_removed = self
-                                                .inner
-                                                .substreams_wake_up
-                                                .remove(&(Some(when.clone()), stream_id));
-                                            debug_assert!(_was_removed);
-                                            self.inner.substreams_wake_up.insert((None, stream_id));
-                                            *substreams_wake_up_key = Some(None);
-                                        }
-                                        _ => {
-                                            self.inner.substreams_wake_up.insert((None, stream_id));
-                                            *substreams_wake_up_key = Some(None);
-                                        }
-                                    }
-                                }
-
                                 // Check whether the remote has the right to send that much data.
                                 // Note that the credits aren't checked in the case of an unknown
                                 // substream.
                                 *remote_allowed_window = remote_allowed_window
                                     .checked_sub(u64::from(length))
                                     .ok_or(Error::CreditsExceeded)?;
+
+                                if fin {
+                                    self.inner
+                                        .close_remote_write(stream_id, &outer_read_write.now);
+                                }
                             }
 
                             // Switch to the `DataFrame` state in order to process the frame, even
@@ -1231,9 +1208,9 @@ where
                             // Note that the spec is unclear about whether the remote can or
                             // should continue sending FIN flags on window size frames after
                             // their side of the substream has already been closed before.
-                            if fin {
-                                *remote_write_closed = true;
-                            }
+                            // Only the first FIN wakes the substream up, as it might be dead by
+                            // the time the next ones arrive.
+                            let newly_closed = fin && !*remote_write_closed;
 
                             // If a substream was processed with a non-zero queuable bytes
                             // value (i.e. `allowed_window` non-zero) but yields empty write
@@ -1252,6 +1229,11 @@ where
                             *allowed_window = allowed_window
                                 .checked_add(u64::from(length))
                                 .ok_or(Error::LocalCreditsOverflow)?;
+
+                            if newly_closed {
+                                self.inner
+                                    .close_remote_write(stream_id, &outer_read_write.now);
+                            }
 
                             self.inner.incoming = Incoming::Header;
                         }
@@ -1711,6 +1693,50 @@ where
             remaining_bytes: data_frame_size,
         };
         Ok(())
+    }
+}
+
+impl<TNow, TSub> YamuxInner<TNow, TSub>
+where
+    TNow: Clone + cmp::Ord,
+{
+    /// Closes the reading side of the given substream after the remote has sent a FIN, and
+    /// wakes it up.
+    fn close_remote_write(&mut self, substream_id: NonZero<u32>, now: &TNow) {
+        let Some(Substream {
+            state:
+                SubstreamState::Healthy {
+                    remote_write_closed,
+                    substreams_wake_up_key,
+                    ..
+                },
+            ..
+        }) = self.substreams.get_mut(&substream_id)
+        else {
+            return;
+        };
+
+        *remote_write_closed = true;
+
+        // No need to send window frames anymore if the remote has sent a FIN.
+        self.window_frames_to_send.remove(&substream_id);
+
+        match substreams_wake_up_key {
+            Some(Some(when)) if *when <= *now => {}
+            Some(None) => {}
+            Some(Some(when)) => {
+                let _was_removed = self
+                    .substreams_wake_up
+                    .remove(&(Some(when.clone()), substream_id));
+                debug_assert!(_was_removed);
+                self.substreams_wake_up.insert((None, substream_id));
+                *substreams_wake_up_key = Some(None);
+            }
+            None => {
+                self.substreams_wake_up.insert((None, substream_id));
+                *substreams_wake_up_key = Some(None);
+            }
+        }
     }
 }
 
