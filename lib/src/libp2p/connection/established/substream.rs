@@ -153,7 +153,7 @@ enum SubstreamInner<TNow> {
         /// Bound on [`SubstreamInner::RequestOut::timeout`], however long the response keeps
         /// arriving.
         max_timeout: TNow,
-        /// Length of the incoming buffer when the response last progressed.
+        /// Length of the incoming buffer at the end of the previous `read_write` call.
         incoming_len: usize,
         /// State of the protocol negotiation. `None` if the negotiation has finished.
         negotiation: Option<multistream_select::InProgress<String>>,
