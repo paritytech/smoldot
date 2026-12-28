@@ -19,8 +19,8 @@
 
 use super::{
     Config, ConnectionId, Event, InboundTy, MultiStreamConnectionTask, MultiStreamHandshakeKind,
-    Network, NotificationsOutErr, SingleStreamConnectionTask, SingleStreamHandshakeKind,
-    SubstreamFate, SubstreamId,
+    Network, NotificationsOutErr, RequestTimeout, SingleStreamConnectionTask,
+    SingleStreamHandshakeKind, SubstreamFate, SubstreamId,
 };
 use crate::libp2p::{
     connection::{established, noise::NoiseKey},
@@ -1653,7 +1653,7 @@ fn multi_stream_request_not_starved_by_ping_resets() {
         harness.alice.conn_id,
         "/test-req/1".into(),
         Some(b"req".to_vec()),
-        Duration::from_secs(1),
+        RequestTimeout::fixed(Duration::from_secs(1)),
         64,
     );
     harness.deliver_coord_to_conn(Side::Alice);
@@ -1702,7 +1702,7 @@ fn multi_stream_respond_in_request_crossing_remote_reset() {
         harness.bob.conn_id,
         "/test-req/1.0.0".to_string(),
         Some(b"request".to_vec()),
-        Duration::from_secs(10),
+        RequestTimeout::fixed(Duration::from_secs(10)),
         1024,
     );
     let events = harness.pump(true, true);

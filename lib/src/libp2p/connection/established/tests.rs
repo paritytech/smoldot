@@ -19,7 +19,7 @@
 
 use super::{
     BitswapOutOpenErr, Config, Event, InboundError, InboundTy, NotificationsOutErr, RequestError,
-    SingleStream,
+    RequestTimeout, SingleStream,
 };
 use crate::libp2p::read_write::ReadWrite;
 use core::{cmp, mem, time::Duration};
@@ -308,7 +308,7 @@ fn successful_request() {
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
         connections.now,
-        Duration::from_secs(5),
+        RequestTimeout::fixed(Duration::from_secs(5)),
         1024,
         (),
     );
@@ -371,7 +371,7 @@ fn refused_request() {
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
         connections.now,
-        Duration::from_secs(5),
+        RequestTimeout::fixed(Duration::from_secs(5)),
         1024,
         (),
     );
@@ -435,7 +435,7 @@ fn request_protocol_not_supported() {
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
         connections.now,
-        Duration::from_secs(5),
+        RequestTimeout::fixed(Duration::from_secs(5)),
         1024,
         (),
     );
@@ -480,7 +480,7 @@ fn request_timeout() {
         "test-request-protocol".to_owned(),
         Some(b"request payload".to_vec()),
         connections.now,
-        Duration::from_secs(5),
+        RequestTimeout::fixed(Duration::from_secs(5)),
         1024,
         (),
     );
@@ -1122,10 +1122,15 @@ fn bitswap_multiple_messages() {
     assert_eq!(received, messages);
 }
 
+const PROGRESSING: RequestTimeout = RequestTimeout {
+    idle: Duration::from_secs(5),
+    total: Duration::from_secs(20),
+};
+
 /// Runs an outgoing request whose response arrives in `chunks` pieces, one every `interval`, and
 /// returns its outcome. The substream is also polled when it asks to be woken up.
 fn chunked_response(
-    timeout: Duration,
+    timeout: RequestTimeout,
     interval: Duration,
     chunks: usize,
 ) -> Result<Vec<u8>, RequestError> {
@@ -1180,18 +1185,25 @@ fn chunked_response(
 
 #[test]
 fn request_timeout_spares_a_slow_but_steady_response() {
-    let response = chunked_response(Duration::from_secs(5), Duration::from_secs(3), 5);
+    let response = chunked_response(PROGRESSING, Duration::from_secs(3), 5);
     assert_eq!(response.unwrap(), vec![0xab; 40]);
 }
 
 #[test]
+fn fixed_request_timeout_ignores_progress() {
+    let timeout = RequestTimeout::fixed(Duration::from_secs(5));
+    let response = chunked_response(timeout, Duration::from_secs(3), 5);
+    assert!(matches!(response, Err(RequestError::Timeout)));
+}
+
+#[test]
 fn request_timeout_fails_a_stalled_response() {
-    let response = chunked_response(Duration::from_secs(5), Duration::from_secs(6), 5);
+    let response = chunked_response(PROGRESSING, Duration::from_secs(6), 5);
     assert!(matches!(response, Err(RequestError::Timeout)));
 }
 
 #[test]
 fn request_timeout_bounds_a_steady_response() {
-    let response = chunked_response(Duration::from_secs(5), Duration::from_secs(3), 10);
+    let response = chunked_response(PROGRESSING, Duration::from_secs(3), 10);
     assert!(matches!(response, Err(RequestError::Timeout)));
 }

@@ -1,10 +1,10 @@
 changes:
   - section: fixed
     description: |
-      A request whose response is still arriving no longer fails with a timeout
-      on a slow or lossy link. The timeout now applies to the response making no
-      progress, and a response that keeps arriving is given at most four times
-      the request timeout.
+      A GrandPa warp sync request whose response is still arriving no longer
+      fails after 24 seconds on a slow or lossy link. The 24 seconds now apply to
+      the response making no progress, and a response that keeps arriving is given
+      at most 96 seconds. The timeouts of the other requests don't change.
   - section: fixed
     description: |
       A request on a WebRTC connection no longer stays pending forever when the

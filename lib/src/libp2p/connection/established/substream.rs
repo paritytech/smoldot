@@ -37,9 +37,24 @@ use core::{
     time::Duration,
 };
 
-/// An outgoing request fails once its response has gone the request timeout without progressing,
-/// or after this many request timeouts in total.
-const MAX_REQUEST_TIMEOUTS: u32 = 4;
+/// How long an outgoing request can take before it fails.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct RequestTimeout {
+    /// Maximum duration without any progress in the response.
+    pub idle: Duration,
+    /// Maximum duration of the whole request, even if the response is still progressing.
+    pub total: Duration,
+}
+
+impl RequestTimeout {
+    /// The request must finish within the given duration, whether or not the response progresses.
+    pub fn fixed(duration: Duration) -> Self {
+        RequestTimeout {
+            idle: duration,
+            total: duration,
+        }
+    }
+}
 
 /// State machine containing the state of a single substream of an established connection.
 pub struct Substream<TNow> {
@@ -130,8 +145,8 @@ enum SubstreamInner<TNow> {
     RequestOut {
         /// When the request will time out, unless more of the response arrives first.
         timeout: TNow,
-        /// How long the response may go without progress.
-        timeout_duration: Duration,
+        /// See [`RequestTimeout::idle`].
+        idle_timeout: Duration,
         /// Bound on [`SubstreamInner::RequestOut::timeout`], however long the response keeps
         /// arriving.
         max_timeout: TNow,
@@ -322,7 +337,7 @@ where
     pub fn request_out(
         requested_protocol: String,
         now: TNow,
-        timeout: Duration,
+        timeout: RequestTimeout,
         request: Option<Vec<u8>>,
         max_response_size: usize,
     ) -> Self {
@@ -341,9 +356,9 @@ where
 
         Substream {
             inner: SubstreamInner::RequestOut {
-                timeout: now.clone() + timeout,
-                timeout_duration: timeout,
-                max_timeout: now + timeout * MAX_REQUEST_TIMEOUTS,
+                timeout: now.clone() + cmp::min(timeout.idle, timeout.total),
+                idle_timeout: timeout.idle,
+                max_timeout: now + timeout.total,
                 incoming_len: 0,
                 negotiation: Some(negotiation),
                 request: request_payload,
@@ -720,7 +735,7 @@ where
 
             SubstreamInner::RequestOut {
                 mut timeout,
-                timeout_duration,
+                idle_timeout,
                 max_timeout,
                 incoming_len,
                 mut negotiation,
@@ -728,11 +743,10 @@ where
                 mut response_size,
                 response_max_size,
             } => {
-                // A large response can take longer than the timeout on a slow link, so the
-                // timeout only applies to the response not progressing.
+                // A large response can take longer than the idle timeout on a slow link.
                 if read_write.incoming_buffer.len() != incoming_len {
                     timeout = cmp::min(
-                        cmp::max(timeout, read_write.now.clone() + timeout_duration),
+                        cmp::max(timeout, read_write.now.clone() + idle_timeout),
                         max_timeout.clone(),
                     );
                 }
@@ -841,7 +855,7 @@ where
                 (
                     Some(SubstreamInner::RequestOut {
                         timeout,
-                        timeout_duration,
+                        idle_timeout,
                         max_timeout,
                         incoming_len: read_write.incoming_buffer.len(),
                         negotiation,

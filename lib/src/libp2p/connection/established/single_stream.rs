@@ -53,7 +53,7 @@
 use super::{
     super::{super::read_write::ReadWrite, noise, yamux},
     Config, Event, SubstreamId, SubstreamIdInner,
-    substream::{self, RespondInRequestError},
+    substream::{self, RequestTimeout, RespondInRequestError},
 };
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -470,8 +470,8 @@ where
     /// After the remote has sent back a response, an [`Event::Response`] event will be generated
     /// locally. The `user_data` parameter will be passed back.
     ///
-    /// The request fails if the response doesn't progress for `timeout`, counted from `now` until
-    /// its first bytes arrive, or if it is still incomplete after four times `timeout`.
+    /// The request fails if the response goes [`RequestTimeout::idle`] without progressing or is
+    /// still incomplete after [`RequestTimeout::total`], both counted from `now`.
     ///
     /// # Panic
     ///
@@ -482,7 +482,7 @@ where
         protocol_name: String,
         request: Option<Vec<u8>>,
         now: TNow,
-        timeout: Duration,
+        timeout: RequestTimeout,
         max_response_size: usize,
         user_data: TSubUd,
     ) -> SubstreamId {

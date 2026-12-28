@@ -28,7 +28,8 @@ pub use multi_stream::{MultiStream, SubstreamFate};
 pub use single_stream::{ConnectionPrototype, Error, SingleStream};
 pub use substream::{
     BitswapInClosedErr, BitswapOutClosedErr, BitswapOutOpenErr, InboundError, InboundTy,
-    NotificationsInClosedErr, NotificationsOutErr, RequestError, RespondInRequestError,
+    NotificationsInClosedErr, NotificationsOutErr, RequestError, RequestTimeout,
+    RespondInRequestError,
 };
 
 /// Identifier of a request or a notifications substream.

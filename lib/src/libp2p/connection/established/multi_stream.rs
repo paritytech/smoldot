@@ -18,7 +18,8 @@
 // TODO: needs docs
 
 use super::{
-    super::super::read_write::ReadWrite, Config, Event, SubstreamId, SubstreamIdInner, substream,
+    super::super::read_write::ReadWrite, Config, Event, RequestTimeout, SubstreamId,
+    SubstreamIdInner, substream,
 };
 use crate::{libp2p::connection::webrtc_framing, util};
 
@@ -460,14 +461,14 @@ where
     /// After the remote has sent back a response, an [`Event::Response`] event will be generated
     /// locally. The `user_data` parameter will be passed back.
     ///
-    /// The request fails if the response doesn't progress for `timeout`, counted from `now` until
-    /// its first bytes arrive, or if it is still incomplete after four times `timeout`.
+    /// The request fails if the response goes [`RequestTimeout::idle`] without progressing or is
+    /// still incomplete after [`RequestTimeout::total`], both counted from `now`.
     pub fn add_request(
         &mut self,
         protocol_name: String,
         request: Option<Vec<u8>>,
         now: TNow,
-        timeout: Duration,
+        timeout: RequestTimeout,
         max_response_size: usize,
         user_data: TSubUd,
     ) -> SubstreamId {
