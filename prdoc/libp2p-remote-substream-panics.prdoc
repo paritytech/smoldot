@@ -1,0 +1,14 @@
+changes:
+  - section: fixed
+    description: |
+      Fix a crash of the light client when a peer resets a request substream
+      while smoldot is sending the response over WebRTC.
+  - section: fixed
+    description: |
+      Fix crashes and leaked substreams when an outgoing notifications or
+      Bitswap substream is closed before it opens or after its opening fails,
+      or when the peer closes a Bitswap substream as it accepts it.
+  - section: fixed
+    description: |
+      Fix a crash of debug builds when a peer sends an encrypted Noise message
+      shorter than its authentication tag.
