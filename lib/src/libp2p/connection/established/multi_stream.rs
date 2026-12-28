@@ -18,7 +18,8 @@
 // TODO: needs docs
 
 use super::{
-    super::super::read_write::ReadWrite, Config, Event, SubstreamId, SubstreamIdInner, substream,
+    super::super::read_write::ReadWrite, Config, Event, RequestTimeout, SubstreamId,
+    SubstreamIdInner, substream,
 };
 use crate::{libp2p::connection::webrtc_framing, util};
 
@@ -200,6 +201,10 @@ where
                 user_data: None,
                 framing: webrtc_framing::WebRtcFraming::new(),
             }
+        } else if let Some(desired) = self.desired_out_substreams.pop_front() {
+            // The substreams that the API waits for come first, as the remote can reset the ping
+            // substream every time it is opened.
+            desired
         } else if self.ping_substream.is_none() {
             let out_substream_id = self.next_out_substream_id;
             self.next_out_substream_id += 1;
@@ -212,8 +217,6 @@ where
                 user_data: None,
                 framing: webrtc_framing::WebRtcFraming::new(),
             }
-        } else if let Some(desired) = self.desired_out_substreams.pop_front() {
-            desired
         } else {
             // TODO: reset the new substream
             todo!()
@@ -458,14 +461,14 @@ where
     /// After the remote has sent back a response, an [`Event::Response`] event will be generated
     /// locally. The `user_data` parameter will be passed back.
     ///
-    /// The timeout is the time between the moment the substream is opened and the moment the
-    /// response is sent back. If the emitter doesn't send the request or if the receiver doesn't
-    /// answer during this time window, the request is considered failed.
+    /// The request fails if the response goes [`RequestTimeout::idle`] without progressing or is
+    /// still incomplete after [`RequestTimeout::total`], both counted from `now`.
     pub fn add_request(
         &mut self,
         protocol_name: String,
         request: Option<Vec<u8>>,
-        timeout: TNow,
+        now: TNow,
+        timeout: RequestTimeout,
         max_response_size: usize,
         user_data: TSubUd,
     ) -> SubstreamId {
@@ -476,6 +479,7 @@ where
             id: substream_id,
             inner: Some(substream::Substream::request_out(
                 protocol_name,
+                now,
                 timeout,
                 request,
                 max_response_size,

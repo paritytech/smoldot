@@ -31,11 +31,33 @@ use crate::{
 
 use alloc::{borrow::ToOwned as _, collections::VecDeque, string::String, vec::Vec};
 use core::{
-    fmt, mem,
+    cmp, fmt, mem,
     num::NonZero,
     ops::{Add, Sub},
     time::Duration,
 };
+
+/// How long an outgoing request can take before it fails.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct RequestTimeout {
+    /// Maximum duration without any progress in the response.
+    ///
+    /// On a single-stream connection, progress is only noticed when this duration elapses. A
+    /// stalled response thus fails between one and two times this duration after its last bytes.
+    pub idle: Duration,
+    /// Maximum duration of the whole request, even if the response is still progressing.
+    pub total: Duration,
+}
+
+impl RequestTimeout {
+    /// The request must finish within the given duration, whether or not the response progresses.
+    pub fn fixed(duration: Duration) -> Self {
+        RequestTimeout {
+            idle: duration,
+            total: duration,
+        }
+    }
+}
 
 /// State machine containing the state of a single substream of an established connection.
 pub struct Substream<TNow> {
@@ -124,8 +146,15 @@ enum SubstreamInner<TNow> {
 
     /// Outgoing request.
     RequestOut {
-        /// When the request will time out in the absence of response.
+        /// When the request will time out, unless more of the response arrives first.
         timeout: TNow,
+        /// See [`RequestTimeout::idle`].
+        idle_timeout: Duration,
+        /// Bound on [`SubstreamInner::RequestOut::timeout`], however long the response keeps
+        /// arriving.
+        max_timeout: TNow,
+        /// Length of the incoming buffer at the end of the previous `read_write` call.
+        incoming_len: usize,
         /// State of the protocol negotiation. `None` if the negotiation has finished.
         negotiation: Option<multistream_select::InProgress<String>>,
         /// Request payload to write out.
@@ -310,7 +339,8 @@ where
     /// `Some(&[])` writes a single `0` for the request.
     pub fn request_out(
         requested_protocol: String,
-        timeout: TNow,
+        now: TNow,
+        timeout: RequestTimeout,
         request: Option<Vec<u8>>,
         max_response_size: usize,
     ) -> Self {
@@ -329,7 +359,10 @@ where
 
         Substream {
             inner: SubstreamInner::RequestOut {
-                timeout,
+                timeout: now.clone() + cmp::min(timeout.idle, timeout.total),
+                idle_timeout: timeout.idle,
+                max_timeout: now + timeout.total,
+                incoming_len: 0,
                 negotiation: Some(negotiation),
                 request: request_payload,
                 response_size: None,
@@ -706,12 +739,23 @@ where
             }
 
             SubstreamInner::RequestOut {
-                timeout,
+                mut timeout,
+                idle_timeout,
+                max_timeout,
+                incoming_len,
                 mut negotiation,
                 mut request,
                 mut response_size,
                 response_max_size,
             } => {
+                // A large response can take longer than the idle timeout on a slow link.
+                if read_write.incoming_buffer.len() != incoming_len {
+                    timeout = cmp::min(
+                        cmp::max(timeout, read_write.now.clone() + idle_timeout),
+                        max_timeout.clone(),
+                    );
+                }
+
                 // Note that this might trigger timeouts for requests whose response is available
                 // in `incoming_buffer`. This is intentional, as from the perspective of
                 // `read_write` the response arrived after the timeout. It is the responsibility
@@ -816,6 +860,9 @@ where
                 (
                     Some(SubstreamInner::RequestOut {
                         timeout,
+                        idle_timeout,
+                        max_timeout,
+                        incoming_len: read_write.incoming_buffer.len(),
                         negotiation,
                         request,
                         response_size,

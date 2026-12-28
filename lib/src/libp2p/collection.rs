@@ -69,7 +69,7 @@ use rand_chacha::{
 
 pub use super::peer_id::PeerId;
 pub use super::read_write::ReadWrite;
-pub use established::{InboundError, InboundTy, SubstreamFate};
+pub use established::{InboundError, InboundTy, RequestTimeout, SubstreamFate};
 pub use single_stream_handshake::HandshakeError;
 
 pub use multi_stream::MultiStreamConnectionTask;
@@ -729,10 +729,8 @@ where
     /// doesn't support the given protocol, if the request or response doesn't respect the protocol
     /// limits, or if the remote takes too much time to answer.
     ///
-    /// The timeout is the time between the moment the substream is opened and the moment the
-    /// response is sent back. It starts ticking only after the request starts being sent. If the
-    /// emitter doesn't send the request or if the receiver doesn't answer during this time
-    /// window, the request is considered failed.
+    /// The timeout starts ticking once the connection task processes the request. See
+    /// [`RequestTimeout`].
     ///
     /// # Panic
     ///
@@ -745,7 +743,7 @@ where
         target: ConnectionId,
         protocol_name: String,
         request_data: Option<Vec<u8>>,
-        timeout: Duration,
+        timeout: RequestTimeout,
         max_response_size: usize,
     ) -> SubstreamId {
         let connection = match self.connections.get(&target) {
@@ -2373,7 +2371,7 @@ enum CoordinatorToConnectionInner {
     StartRequest {
         protocol_name: String,
         request_data: Option<Vec<u8>>,
-        timeout: Duration,
+        timeout: RequestTimeout,
         max_response_size: usize,
         /// Id of the substream assigned by the coordinator.
         /// This is **not** the same as the actual substream used in the connection.
