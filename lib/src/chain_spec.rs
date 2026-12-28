@@ -506,6 +506,7 @@ impl LightSyncState {
             consensus: ChainInformationConsensus::Babe {
                 slots_per_epoch: NonZero::<u64>::new(next_epoch.duration)
                     .ok_or(CheckpointToChainInformationError::InvalidBabeSlotsPerEpoch)?,
+                slot_duration: None,
                 finalized_block_epoch_information: Some(convert_epoch(current_epoch)),
                 finalized_next_epoch_transition: convert_epoch(next_epoch),
             },
