@@ -543,6 +543,7 @@ impl ChainInformationBuild {
                     .number
                     != 0 =>
                 {
+                    let config = inner.babe_configuration_call_output.take().unwrap();
                     chain_information::ChainInformationConsensus::Babe {
                         finalized_block_epoch_information: Some(Box::new(
                             inner.babe_current_epoch_call_output.take().unwrap(),
@@ -550,17 +551,15 @@ impl ChainInformationBuild {
                         finalized_next_epoch_transition: Box::new(
                             inner.babe_next_epoch_call_output.take().unwrap(),
                         ),
-                        slots_per_epoch: inner
-                            .babe_configuration_call_output
-                            .take()
-                            .unwrap()
-                            .slots_per_epoch,
+                        slots_per_epoch: config.slots_per_epoch,
+                        slot_duration: config.slot_duration,
                     }
                 }
                 (false, Some(_), _) => {
                     let config = inner.babe_configuration_call_output.take().unwrap();
                     chain_information::ChainInformationConsensus::Babe {
                         slots_per_epoch: config.slots_per_epoch,
+                        slot_duration: config.slot_duration,
                         finalized_block_epoch_information: None,
                         finalized_next_epoch_transition: Box::new(
                             chain_information::BabeEpochInformation {
@@ -921,6 +920,7 @@ fn decode_aura_authorities_output(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BabeGenesisConfiguration {
+    slot_duration: Option<NonZero<u64>>,
     slots_per_epoch: NonZero<u64>,
     epoch0_configuration: header::BabeNextConfig,
     epoch0_information: header::BabeNextEpoch,
@@ -988,9 +988,9 @@ fn decode_babe_configuration_output(
                     }
                 },
             ),
-            |(_slot_duration, slots_per_epoch, c0, c1, authorities, randomness, allowed_slots)| {
-                // Note that the slot duration is unused as it is not modifiable anyway.
+            |(slot_duration, slots_per_epoch, c0, c1, authorities, randomness, allowed_slots)| {
                 BabeGenesisConfiguration {
+                    slot_duration: NonZero::new(slot_duration),
                     slots_per_epoch,
                     epoch0_configuration: header::BabeNextConfig {
                         c: (c0, c1),
@@ -1193,6 +1193,7 @@ mod tests {
         assert_eq!(
             super::decode_babe_configuration_output(&data, true).unwrap(),
             super::BabeGenesisConfiguration {
+                slot_duration: NonZero::<u64>::new(6000),
                 slots_per_epoch: NonZero::<u64>::new(600).unwrap(),
                 epoch0_configuration: header::BabeNextConfig {
                     allowed_slots: header::BabeAllowedSlots::PrimaryAndSecondaryPlainSlots,
