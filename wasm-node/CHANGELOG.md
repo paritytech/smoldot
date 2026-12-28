@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 3.10.1 - 2026-12-17
+
+### Fixed
+
+- Fix a panic when a transaction is validated against a block that was unpinned in the meantime. The validation is now retried against the current best block. ([#3436](https://github.com/paritytech/smoldot/pull/3436); fixes [#3390](https://github.com/paritytech/smoldot/issues/3390))
+- A subscribed statement topic is now covered by another replica while the peer picked for the topic is banned. The replica that took the topic over keeps it after the ban ends. ([#3477](https://github.com/paritytech/smoldot/pull/3477); fixes [#3470](https://github.com/paritytech/smoldot/issues/3470))
+- A statement subscriber that reads slowly no longer stalls the whole networking of the light client. Its statement subscriptions end with an error notification, and the peers send the matching statements again once it subscribes again. ([#3490](https://github.com/paritytech/smoldot/pull/3490); fixes [#3323](https://github.com/paritytech/smoldot/issues/3323))
+- Fix out-of-memory when decoding a Merkle proof that reuses the same node many times. ([#3517](https://github.com/paritytech/smoldot/pull/3517))
+- Fix a crash when decoding a statement protocol bloom filter with a very large length. ([#3517](https://github.com/paritytech/smoldot/pull/3517))
+- BABE blocks whose slot is more than 30 seconds in the future compared to the local clock are now rejected. Before, a single validator could make many blocks for future slots at once and take over the best block. ([#3528](https://github.com/paritytech/smoldot/pull/3528))
+- Fix a long CPU stall when decoding a Merkle proof with many invalid tries that share the same nodes. ([#3529](https://github.com/paritytech/smoldot/pull/3529))
+
 ## 3.10.0 - 2026-12-08
 
 ### Added

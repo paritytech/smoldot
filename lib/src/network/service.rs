@@ -98,8 +98,8 @@ pub use crate::libp2p::{
     collection::{
         BitswapOutOpenErr, ConnectionId, ConnectionToCoordinator, CoordinatorToConnection,
         InboundError, MultiStreamConnectionTask, MultiStreamHandshakeKind, NotificationsOutErr,
-        ReadWrite, RequestError, SingleStreamConnectionTask, SingleStreamHandshakeKind,
-        SubstreamId,
+        ReadWrite, RequestError, RequestTimeout, SingleStreamConnectionTask,
+        SingleStreamHandshakeKind, SubstreamId,
     },
     connection::{
         established,
@@ -1500,7 +1500,7 @@ where
                             codec::encode_protocol_name_string(codec::ProtocolName::Identify),
                             Some(Vec::new()),
                             // Identify is fast: a generous-but-bounded timeout is fine.
-                            Duration::from_secs(20),
+                            RequestTimeout::fixed(Duration::from_secs(20)),
                             16 * 1024,
                         );
                         let _prev = self.substreams.insert(
@@ -3491,7 +3491,7 @@ where
             Protocol::Sync {
                 chain_index: chain_id.0,
             },
-            timeout,
+            RequestTimeout::fixed(timeout),
         )
     }
 
@@ -3506,7 +3506,7 @@ where
         target: &PeerId,
         chain_id: ChainId,
         begin_hash: [u8; 32],
-        timeout: Duration,
+        timeout: RequestTimeout,
     ) -> Result<SubstreamId, StartRequestError> {
         let request_data = begin_hash.to_vec();
 
@@ -3562,7 +3562,7 @@ where
             Protocol::State {
                 chain_index: chain_id.0,
             },
-            timeout,
+            RequestTimeout::fixed(timeout),
         )
     }
 
@@ -3599,7 +3599,7 @@ where
             Protocol::LightStorage {
                 chain_index: chain_id.0,
             },
-            timeout,
+            RequestTimeout::fixed(timeout),
         )?)
     }
 
@@ -3643,7 +3643,7 @@ where
             Protocol::LightCall {
                 chain_index: chain_id.0,
             },
-            timeout,
+            RequestTimeout::fixed(timeout),
         )?)
     }
 
@@ -3683,7 +3683,7 @@ where
             Protocol::LightStorage {
                 chain_index: chain_id.0,
             },
-            timeout,
+            RequestTimeout::fixed(timeout),
         )?)
     }
 
@@ -3715,7 +3715,7 @@ where
             Protocol::Kad {
                 chain_index: chain_id.0,
             },
-            timeout,
+            RequestTimeout::fixed(timeout),
         )
     }
 
@@ -3725,7 +3725,7 @@ where
         target: &PeerId,
         request_data: Vec<u8>,
         protocol: Protocol,
-        timeout: Duration,
+        timeout: RequestTimeout,
     ) -> Result<SubstreamId, StartRequestError> {
         let Some(&peer_index) = self.peers_by_peer_id.get(target) else {
             // If the `PeerId` is unknown, then we also don't have any connection to it.
