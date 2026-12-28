@@ -457,8 +457,10 @@ where
 
     /// Adds a new multi-stream connection to the collection.
     ///
-    /// Must be passed the moment (as a `TNow`) when the connection process has been started, in
-    /// order to determine when the handshake timeout expires.
+    /// Must be passed the moment (as a `TNow`) when the connection process has been started.
+    ///
+    /// The handshake timeout starts once the substream that carries the handshake is open. The
+    /// API user is responsible for bounding how long opening that substream takes.
     pub fn insert_multi_stream<TSubId>(
         &mut self,
         when_connection_start: TNow,
@@ -522,6 +524,7 @@ where
                 seed
             },
             when_connection_start,
+            self.handshake_timeout,
             handshake,
             self.max_inbound_substreams,
             substreams_capacity,
