@@ -251,6 +251,12 @@ where
             // First, try to send out data currently being queued for sending.
             read_write.write_from_vec_deque(&mut self.data_send_out);
 
+            // The negotiation can't finish if the remote has stopped reading before everything
+            // has been sent, for example with a `STOP_SENDING`.
+            if !self.data_send_out.is_empty() && read_write.write_bytes_queueable.is_none() {
+                return Err(Error::WriteClosed);
+            }
+
             // The `Finishing` state is special because it doesn't expect any incoming message
             // anymore, and just finishes the negotiation after all the data has been written out.
             // As such, we do not proceed further unless we have finished sending out everything.
@@ -418,7 +424,35 @@ mod tests {
     use alloc::collections::VecDeque;
     use core::{cmp, mem};
 
-    use super::{super::super::read_write::ReadWrite, Config, Message, Negotiation, write_message};
+    use super::{
+        super::super::read_write::ReadWrite, Config, Error, Message, Negotiation, write_message,
+    };
+
+    #[test]
+    fn fails_when_remote_stops_reading() {
+        // The remote stops reading, for example with a `STOP_SENDING`, before the handshake is
+        // sent.
+        let negotiation = Negotiation::new(Config::<String>::Listener {
+            max_protocol_name_len: 4,
+        });
+        let Negotiation::InProgress(negotiation) = negotiation else {
+            panic!()
+        };
+        let mut read_write = ReadWrite {
+            now: 0,
+            incoming_buffer: Vec::new(),
+            expected_incoming_bytes: Some(0),
+            read_bytes: 0,
+            write_bytes_queued: 0,
+            write_bytes_queueable: None,
+            write_buffers: Vec::new(),
+            wake_up_after: None,
+        };
+        assert!(matches!(
+            negotiation.read_write(&mut read_write),
+            Err(Error::WriteClosed)
+        ));
+    }
 
     #[test]
     fn encode() {
