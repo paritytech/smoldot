@@ -948,6 +948,32 @@ test.serial('consecutive NetworkErrors expire while explicit quota waits get a f
     t.deepEqual(cfg.events.filter(e => e[0] === 'reset'), [['reset', 'stream creation failed']]);
 });
 
+test.serial('NetworkErrors only expire while no stream is open', async t => {
+    const { cfg, connection, session } = await setup(t);
+    await open(connection, session, rawStream());
+    const originalNow = Object.getOwnPropertyDescriptor(performance, 'now');
+    let now = 0;
+    Object.defineProperty(performance, 'now', { configurable: true, value: () => now });
+    t.teardown(() => {
+        if (originalNow) Object.defineProperty(performance, 'now', originalNow);
+        else delete performance.now;
+    });
+    // The peer's stream limit can keep an open failing for longer than the deadline.
+    const times = [0, 30_000, 40_000, 59_999, 60_000];
+    let attempts = 0;
+    session.createBidirectionalStream = async () => {
+        // Once the last stream is gone, the deadline starts from the next failure.
+        if (attempts === 2) connection.reset(0);
+        now = times[attempts++];
+        throw new DOMException('stream creation failed', 'NetworkError');
+    };
+    connection.openOutSubstream();
+    await session.closed;
+    await tick();
+    t.is(attempts, times.length);
+    t.deepEqual(cfg.events.filter(e => e[0] === 'reset'), [['reset', 'stream creation failed']]);
+});
+
 for (const dropFinalHandle of [false, true]) {
     test.serial(`forced shutdown cancels a blocked drain (final handle dropped: ${dropFinalHandle})`, async t => {
         const { cfg, connection, session } = await setup(t);

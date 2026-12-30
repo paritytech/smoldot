@@ -758,13 +758,17 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         try {
             raw = await session.createBidirectionalStream(openOptions);
         } catch (error) {
-            // Some browsers reject instead of waiting for credit. Chromium uses NetworkError
-            // for stream creation failures. Session loss is reported by transport.closed.
-            if (error instanceof Error && error.name === 'QuotaExceededError') {
+            // Some browsers reject instead of waiting for credit. Chromium doesn't implement
+            // waitUntilAvailable and uses NetworkError for every stream creation failure,
+            // including the peer's stream limit. While streams are open, the
+            // limit is the likely cause, and giving up would close a session that works.
+            // Session loss is reported by transport.closed.
+            const name = error instanceof Error ? error.name : undefined;
+            if (name === 'QuotaExceededError' || (name === 'NetworkError' && streams.size !== 0)) {
                 networkErrorSince = undefined;
                 return false;
             }
-            if (error instanceof Error && error.name === 'NetworkError') {
+            if (name === 'NetworkError') {
                 const now = performance.now();
                 networkErrorSince ??= now;
                 if (now - networkErrorSince < networkErrorTimeoutMs) return false;
