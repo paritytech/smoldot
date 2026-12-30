@@ -1123,36 +1123,43 @@ test.serial('graceful drops have a separate, reusable drain budget', async t => 
     t.false(cfg.events.some(event => event[0].includes('reset')));
 });
 
-for (const { name, size, limit } of [
-    { name: 'byte', size: 65536, limit: 64 },
-    { name: 'event', size: 1, limit: 256 },
+for (const { name, release } of [
+    { name: 'Rust allows reading again', release: ({ wasm }) => wasm.bindings.stream_resume_reading(1, 0) },
+    { name: 'Rust drops the stream', release: ({ wasm }) => wasm.bindings.connection_stream_reset(1, 0) },
+    { name: 'Rust drops the connection', release: ({ wasm }) => wasm.bindings.reset_connection(1) },
+    { name: 'the peer resets the stream', release: ({ instance }) => { void instance.streamReset(1, 0, 'peer reset'); } },
+    { name: 'the connection fails', release: ({ instance }) => instance.connectionReset(1, 'session closed') },
+    { name: 'the executor shuts down', release: ({ instance }) => instance.shutdownExecutor() },
+    { name: 'Rust panics', release: ({ t, wasm }) => { t.throws(() => wasm.bindings.panic(0, 0)); } },
 ]) {
-    test.serial(`worker delivery pauses at the ${name} limit until acknowledged`, async t => {
-        const { port1, port2 } = new MessageChannel();
-        const pending = connectToInstanceServer({ wasmModule: Promise.resolve({}), portToServer: port1, eventCallback() {} });
-        const server = await new Promise(resolve => { port2.onmessage = event => resolve(event.data.serverToClient); });
-        const instance = await pending;
-        const messages = [];
-        server.onmessage = event => messages.push(event.data);
-        t.teardown(() => {
-            port1.close();
-            port2.close();
-            server.close();
+    test.serial(`worker acknowledges a paused read once ${name}`, async t => {
+        const received = [];
+        const wasm = fakeWasm(t, {
+            connection_stream_opened() { },
+            connection_reset() { },
+            stream_reset() { },
+            // Rust pauses stream 0 and keeps reading stream 1.
+            stream_message(_, stream) {
+                received.push(stream);
+                return stream === 0 ? 1 : 0;
+            },
         });
-        server.postMessage({ ty: 'new-connection', connectionId: 1, address: config().address });
-        await tick();
-        await tick();
-        const deliveries = Array.from({ length: limit + 1 }, () => instance.streamMessage(1, new Uint8Array(size), 0));
-        while (messages.length < limit) await tick();
-        await tick();
-        t.is(messages.length, limit);
-
-        server.postMessage({ ty: 'transport-delivered', deliveryId: messages[0].deliveryId });
-        while (messages.length < limit + 1) await tick();
-        t.is(messages.length, limit + 1);
-        for (const message of messages.slice(1))
-            server.postMessage({ ty: 'transport-delivered', deliveryId: message.deliveryId });
-        await Promise.all(deliveries);
+        let connected = false;
+        const instance = await startInstance(t, wasm, true, event => { connected ||= event.ty === 'new-connection'; });
+        newConnection(wasm, 1, encodeWebTransportAddress(), 1000);
+        while (!connected) await tick();
+        await instance.streamOpened(1, 0, 'inbound');
+        await instance.streamOpened(1, 1, 'inbound');
+        let acknowledged = false;
+        const paused = instance.streamMessage(1, new Uint8Array(65536), 0).then(() => { acknowledged = true; });
+        while (received.length < 1) await tick();
+        // A paused stream holds back neither the other streams nor its own acknowledgement.
+        for (let i = 0; i < 100; ++i) await instance.streamMessage(1, new Uint8Array(65536), 1);
+        t.is(received.length, 101);
+        t.false(acknowledged);
+        release({ t, wasm, instance });
+        await paused;
+        t.true(acknowledged);
     });
 }
 
