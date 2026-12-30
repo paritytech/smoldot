@@ -83,9 +83,7 @@ export type ParsedMultiaddr =
     // connecting. `family` restricts the address family, or is `undefined` for either.
     { ty: "webrtc", targetPort: number, hostname: string, family: 4 | 6 | undefined, remoteTlsCertificateSha256: Uint8Array };
 
-export type MultistreamHandshakeInfo =
-    { handshake: 'webrtc', localTlsCertificateSha256: Uint8Array } |
-    { handshake: 'webtransport' };
+export type MultistreamHandshakeInfo = { handshake: 'webrtc', localTlsCertificateSha256: Uint8Array };
 
 /** Decodes the WebTransport address format described by `bindings::connection_new`. */
 export function decodeWebTransportAddress(bytes: Uint8Array): Extract<ParsedMultiaddr, { ty: 'webtransport' }> {
@@ -120,8 +118,6 @@ export function decodeWebTransportAddress(bytes: Uint8Array): Extract<ParsedMult
 }
 
 export function encodeMultistreamHandshakeInfo(info: MultistreamHandshakeInfo): Uint8Array {
-    if (info.handshake === 'webtransport')
-        return new Uint8Array([2]);
     if (info.localTlsCertificateSha256.length !== 32)
         throw new Error('Invalid WebRTC certificate hash');
     const bytes = new Uint8Array(33);
@@ -174,24 +170,16 @@ export interface Instance {
  * isn't sanitized. In other words, you know what you're doing.
  */
 export async function startLocalInstance(config: Config, wasmModule: WebAssembly.Module, eventCallback: (event: Event) => void): Promise<Instance> {
-    // Track the reads that Rust has paused.
-    const webTransportConnections = new Map<number, {
-        streams: Map<number, { resumeRead?: () => void }>,
-    }>();
+    // Reads that Rust has paused. Rust only ever pauses WebTransport streams.
+    let pausedReads: { connectionId: number, streamId: number, resume: () => void }[] = [];
     // Lets the paused reads of a stream, of a connection, or of all connections continue. A
     // stream or connection that is going away must not leave its reader waiting forever.
     const resumeReads = (connectionId?: number, streamId?: number) => {
-        for (const [id, connection] of Array.from(webTransportConnections)) {
-            if (connectionId !== undefined && id !== connectionId)
-                continue;
-            for (const [sid, stream] of Array.from(connection.streams)) {
-                if (streamId !== undefined && sid !== streamId)
-                    continue;
-                const resume = stream.resumeRead;
-                stream.resumeRead = undefined;
-                resume?.();
-            }
-        }
+        const resumed = pausedReads.filter(read =>
+            (connectionId === undefined || read.connectionId === connectionId) &&
+            (streamId === undefined || read.streamId === streamId));
+        pausedReads = pausedReads.filter(read => !resumed.includes(read));
+        for (const read of resumed) read.resume();
     };
     const state: {
         // Null before initialization and after a panic.
@@ -410,7 +398,6 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
                     if (addrPtr + addrLen > mem.length)
                         throw new Error('Truncated WebTransport address');
                     address = decodeWebTransportAddress(mem.subarray(addrPtr, addrPtr + addrLen));
-                    webTransportConnections.set(connectionId, { streams: new Map() });
                     break;
                 }
                 case 0:
@@ -474,7 +461,6 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         // Must close and destroy the connection object.
         reset_connection: (connectionId: number) => {
             resumeReads(connectionId);
-            webTransportConnections.delete(connectionId);
             eventCallback({ ty: "connection-reset", connectionId });
         },
 
@@ -486,7 +472,6 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         // Closes a substream on a multi-stream connection.
         connection_stream_reset: (connectionId: number, streamId: number) => {
             resumeReads(connectionId, streamId);
-            webTransportConnections.get(connectionId)?.streams.delete(streamId);
             eventCallback({ ty: "connection-stream-reset", connectionId, streamId });
         },
 
@@ -758,7 +743,6 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
 
         connectionReset: (connectionId: number, message: string) => {
             resumeReads(connectionId);
-            webTransportConnections.delete(connectionId);
             if (!state.instance)
                 return;
             state.bufferIndices[0] = new TextEncoder().encode(message);
@@ -781,20 +765,18 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
         },
 
         streamMessage: (connectionId: number, message: Uint8Array, streamId?: number) => {
-            const stream = webTransportConnections.get(connectionId)?.streams.get(streamId!);
             if (!state.instance)
                 return;
             state.bufferIndices[0] = message;
             const pause = state.instance.exports.stream_message(connectionId, streamId || 0, 0);
             delete state.bufferIndices[0]
             // Rust asks to stop reading this stream until it calls `stream_resume_reading`.
-            if (pause && stream)
-                return new Promise<void>(resolve => { stream.resumeRead = resolve; });
+            if (pause && streamId !== undefined)
+                return new Promise<void>(resume => { pausedReads.push({ connectionId, streamId, resume }); });
             return;
         },
 
         streamOpened: (connectionId: number, streamId: number, direction: 'inbound' | 'outbound') => {
-            webTransportConnections.get(connectionId)?.streams.set(streamId, {});
             if (!state.instance)
                 return;
             state.instance.exports.connection_stream_opened(
@@ -806,7 +788,6 @@ export async function startLocalInstance(config: Config, wasmModule: WebAssembly
 
         streamReset: (connectionId: number, streamId: number, message: string, code?: number) => {
             resumeReads(connectionId, streamId);
-            webTransportConnections.get(connectionId)?.streams.delete(streamId);
             if (!state.instance)
                 return;
             state.bufferIndices[0] = new TextEncoder().encode(message);

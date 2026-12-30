@@ -714,8 +714,6 @@ function connectWebTransport(config: ConnectionConfig): Connection {
     // Deferring also makes constructor errors obey the asynchronous reset contract.
     const ready = Promise.resolve().then(async () => {
         if (!connectionOpen) return;
-        config.onMultistreamHandshakeInfo({ handshake: 'webtransport' });
-        if (!connectionOpen) return;
         if (typeof WebTransport === 'undefined')
             throw new Error('WebTransport is not available in this environment');
         if (address.certHashes.length === 0 || address.certHashes.some(hash => hash.length !== 32))
@@ -851,7 +849,8 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             }
             if (length === 0) return;
             stream.writableBytes -= length;
-            // Own the bytes across async writes (the caller may reuse Wasm memory).
+            // Join the buffers so that each call is a single write. The copy also keeps the
+            // bytes unchanged until the write runs, whatever the caller does with its buffers.
             const bytes = new Uint8Array(length);
             let offset = 0;
             for (const chunk of data) {

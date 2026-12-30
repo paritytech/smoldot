@@ -1213,15 +1213,6 @@ pub(crate) fn connection_multi_stream_set_handshake_info(
 
     let mut lock = STATE.try_lock().unwrap();
     let connection = lock.connections.get_mut(&connection_id).unwrap();
-    if connection.webtransport != matches!(handshake_info, MultiStreamHandshakeInfo::WebTransport) {
-        drop(lock);
-        bindings::reset_connection(connection_id);
-        connection_reset(
-            connection_id,
-            Box::from(&b"Mismatched multistream metadata"[..]),
-        );
-        return;
-    }
     let ConnectionInner::MultiStream {
         handshake_info: current,
         ..
@@ -1229,10 +1220,8 @@ pub(crate) fn connection_multi_stream_set_handshake_info(
     else {
         unreachable!();
     };
-    // WebTransport is initialized immediately; only WebRTC waits for host metadata.
-    if connection.webtransport {
-        return;
-    }
+    // Only WebRTC waits for host metadata. A WebTransport connection is initialized when it is
+    // created, and the host must not call this function for it.
     assert!(current.is_none());
     *current = Some(handshake_info);
     connection.something_happened.notify(usize::MAX);
@@ -1240,7 +1229,6 @@ pub(crate) fn connection_multi_stream_set_handshake_info(
 
 fn decode_multistream_handshake_info(bytes: &[u8]) -> Option<MultiStreamHandshakeInfo> {
     match bytes {
-        [2] => Some(MultiStreamHandshakeInfo::WebTransport),
         [0, hash @ ..] => Some(MultiStreamHandshakeInfo::WebRtc {
             local_tls_certificate_sha256: hash.try_into().ok()?,
         }),
@@ -1548,10 +1536,6 @@ mod webtransport_tests {
 
     #[test]
     fn handshake_info_abi_vectors() {
-        assert_eq!(
-            decode_multistream_handshake_info(&[2]),
-            Some(MultiStreamHandshakeInfo::WebTransport)
-        );
         let mut rtc = vec![0];
         rtc.extend([7; 32]);
         assert_eq!(
@@ -1560,7 +1544,7 @@ mod webtransport_tests {
                 local_tls_certificate_sha256: [7; 32],
             })
         );
-        for invalid in [vec![], vec![0], vec![1], vec![2, 0], vec![0; 34]] {
+        for invalid in [vec![], vec![0], vec![1], vec![2], vec![0; 34]] {
             assert_eq!(decode_multistream_handshake_info(&invalid), None);
         }
     }

@@ -183,7 +183,7 @@ async function startInstance(t, wasm, worker, eventCallback) {
     return instance;
 }
 
-test('address decoding copies certificate hashes; handshake tags match Rust', t => {
+test('address decoding copies certificate hashes; the handshake tag matches Rust', t => {
     for (const [ip, tag] of [['127.0.0.1', 20], ['::1', 21]]) {
         // Keep these vectors in sync with `address_abi_vectors` in rust/src/platform.rs.
         const bytes = encodeWebTransportAddress(ip, tag, [7, 9], '/a?b');
@@ -193,7 +193,6 @@ test('address decoding copies certificate hashes; handshake tags match Rust', t 
         bytes.fill(0);
         t.is(decoded.certHashes[0][0], 7);
     }
-    t.deepEqual([...encodeMultistreamHandshakeInfo({ handshake: 'webtransport' })], [2]);
     t.deepEqual([...encodeMultistreamHandshakeInfo({ handshake: 'webrtc', localTlsCertificateSha256: new Uint8Array(32).fill(7) })], [0, ...new Array(32).fill(7)]);
 });
 
@@ -224,7 +223,8 @@ test.serial('passes certificate hashes, path and IPv6 URL; remote FIN leaves sen
     const { connection, sessions } = start(t, cfg);
     await tick();
     const session = sessions[0];
-    t.deepEqual(cfg.events, [['handshake-info', { handshake: 'webtransport' }]]);
+    // Only WebRTC has handshake information to report.
+    t.deepEqual(cfg.events, []);
     t.is(session.url, 'https://[::1]:40000/.well-known/libp2p-webtransport?type=noise');
     t.is(session.options.serverCertificateHashes[0].algorithm, 'sha-256');
     t.deepEqual(new Uint8Array(session.options.serverCertificateHashes[0].value), cfg.address.certHashes[0]);
@@ -237,7 +237,7 @@ test.serial('passes certificate hashes, path and IPv6 URL; remote FIN leaves sen
     raw.controller.close();
     await tick();
     t.deepEqual(cfg.events.filter(e => e[0] === 'data'), [['data', [1, 2], 0], ['data', [], 0]]);
-    t.deepEqual(cfg.events[1], ['open', 0, 'inbound']);
+    t.deepEqual(cfg.events[0], ['open', 0, 'inbound']);
     connection.send([new Uint8Array([3])], 0);
     await tick();
     t.deepEqual(raw.events, [[3]]);
@@ -441,20 +441,20 @@ test.serial('local instance decodes transport tags, handshake metadata and FIN',
         { ty: 'new-connection', connectionId: 5, address: { ty: 'webtransport', ip: '127.0.0.1', port: 40000, path: '/', certHashes: [new Uint8Array(32).fill(7)] } },
     ]);
     t.throws(() => decodeWebTransportAddress(dns));
-    instance.connectionMultiStreamSetHandshakeInfo(5, { handshake: 'webtransport' });
+    instance.connectionMultiStreamSetHandshakeInfo(1, { handshake: 'webrtc', localTlsCertificateSha256: new Uint8Array(32).fill(7) });
     instance.streamMessage(5, new Uint8Array([9]), 0);
     instance.streamMessage(5, new Uint8Array(0), 0);
-    t.deepEqual(calls, [['metadata', 5, [2]], ['message', 5, 0, [9]], ['message', 5, 0, []]]);
+    t.deepEqual(calls, [['metadata', 1, [0, ...new Array(32).fill(7)]], ['message', 5, 0, [9]], ['message', 5, 0, []]]);
     const forbidding = await startLocalInstance({ ...instanceConfig, forbidWebTransport: true }, {}, () => { });
     t.teardown(() => forbidding.shutdownExecutor());
     for (const tag of [20, 21]) t.is(wasm.bindings.connection_type_supported(tag), 0);
 });
 
-test.serial('reports handshake metadata before the session is ready', async t => {
+test.serial('a stream requested before the session is ready opens once it is', async t => {
     const { cfg, connection, sessions } = start(t);
     connection.openOutSubstream();
     await tick();
-    t.deepEqual(cfg.events, [['handshake-info', { handshake: 'webtransport' }]]);
+    t.deepEqual(cfg.events, []);
     t.is(sessions[0].created.length, 0);
     sessions[0].readyControl.resolve();
     await tick();
@@ -518,7 +518,6 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed, pause
             }
         }
         const wasm = fakeWasm(t, {
-            connection_multi_stream_set_handshake_info() { },
             connection_stream_opened(_, stream) { openedStreams.add(stream); },
             stream_reset(_, stream) { if (dropped || droppedStreams.has(stream)) callbacksAfterDrop.push('reset'); },
             stream_writable_bytes(_, stream) { if (dropped || droppedStreams.has(stream)) callbacksAfterDrop.push('credit'); },
@@ -541,7 +540,6 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed, pause
             if (event.ty === 'new-connection') {
                 connection = connect({
                     address: event.address,
-                    onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
                     onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
                     onMessage: (data, id) => instance.streamMessage(1, data, id),
                     onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),
@@ -613,7 +611,6 @@ test.serial('worker drains a stream dropped after the page reads FIN but before 
     const finPosted = deferred(), finalDrop = deferred(), writeStarted = deferred();
     let finSeenByRust = false;
     const wasm = fakeWasm(t, {
-        connection_multi_stream_set_handshake_info() { },
         connection_stream_opened() { },
         stream_reset() { },
         stream_writable_bytes() { },
@@ -636,7 +633,6 @@ test.serial('worker drains a stream dropped after the page reads FIN but before 
         if (event.ty === 'new-connection') {
             connection = connect({
                 address: event.address,
-                onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
                 onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
                 onMessage: (data, id) => {
                     const delivered = instance.streamMessage(1, data, id);
@@ -682,7 +678,6 @@ for (const worker of [false, true]) {
         const sessions = mockWebTransport(t);
         const resets = [];
         const wasm = fakeWasm(t, {
-            connection_multi_stream_set_handshake_info() { },
             connection_stream_opened() { },
             stream_writable_bytes() { },
             stream_reset(id, stream, index, hasCode, code) {
@@ -697,7 +692,6 @@ for (const worker of [false, true]) {
             if (event.ty !== 'new-connection') return;
             connection = connect({
                 address: event.address,
-                onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
                 onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
                 onMessage: (data, id) => instance.streamMessage(1, data, id),
                 onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),
@@ -730,7 +724,6 @@ for (const worker of [false, true]) {
         const sessions = mockWebTransport(t);
         const opened = [], credited = [];
         const wasm = fakeWasm(t, {
-            connection_multi_stream_set_handshake_info() { },
             connection_stream_opened(id, stream) {
                 opened.push(stream);
                 // Rust refuses a stream over its inbound limit before this call returns.
@@ -744,7 +737,6 @@ for (const worker of [false, true]) {
             if (event.ty === 'new-connection') {
                 connection = connect({
                     address: event.address,
-                    onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
                     onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
                     onMessage: (data, id) => instance.streamMessage(1, data, id),
                     onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),
@@ -776,7 +768,6 @@ for (const worker of [false, true]) {
         const received = [];
         const stopped = deferred(), reset = deferred();
         const wasm = fakeWasm(t, {
-            connection_multi_stream_set_handshake_info() { },
             connection_stream_opened() { },
             stream_writable_bytes() { },
             stream_send_closed(id, stream) { stopped.resolve([id, stream]); },
@@ -793,7 +784,6 @@ for (const worker of [false, true]) {
             if (event.ty !== 'new-connection') return;
             connection = connect({
                 address: event.address,
-                onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
                 onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
                 onMessage: (data, id) => instance.streamMessage(1, data, id),
                 onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),

@@ -26,7 +26,7 @@ export interface PlatformBindings {
     /**
      * Tries to open a new connection using the given configuration.
      * 
-     * In case of a multistream connection, `onMultistreamHandshakeInfo` should be called as soon
+     * In case of a WebRTC connection, `onMultistreamHandshakeInfo` should be called as soon
      * as possible.
      *
      * @see Connection
@@ -145,8 +145,8 @@ export interface ConnectionConfig {
     address: instance.ParsedMultiaddr,
 
     /**
-     * Callback called when a multistream connection knows information about its handshake. Should
-     * be called as soon as possible.
+     * Callback called when a WebRTC connection knows information about its handshake. Should
+     * be called as soon as possible. Must not be called for a WebTransport connection.
      *
      * Can only happen while the connection is in the `Open` state.
      *

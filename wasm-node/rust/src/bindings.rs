@@ -235,7 +235,7 @@ unsafe extern "C" {
     /// [`connection_reset`] must be called. Once in the `Reset` state, the connection cannot
     /// transition back to the `Open` state.
     ///
-    /// If the connection is a multistream connection, then
+    /// If the connection is a WebRTC connection, then
     /// [`connection_multi_stream_set_handshake_info`] must later be called as soon as possible.
     ///
     /// There exists two kind of connections: single-stream and multi-stream. Single-stream
@@ -529,9 +529,9 @@ pub extern "C" fn timer_finished() {
     crate::timers::timer_finished();
 }
 
-/// Called by the JavaScript code in order to provide information about a multistream connection.
+/// Called by the JavaScript code in order to provide information about a WebRTC connection.
 ///
-/// Must be called at most once per connection object.
+/// Must be called at most once per connection object, and never for a WebTransport connection.
 ///
 /// See also [`connection_new`].
 ///
@@ -542,7 +542,6 @@ pub extern "C" fn timer_finished() {
 ///
 /// The buffer must contain a single 0 byte (indicating WebRTC), followed with the SHA-256 hash of
 /// the local node's TLS certificate.
-/// For raw WebTransport it contains only the byte `2`; no local certificate hash is needed.
 #[unsafe(no_mangle)]
 pub extern "C" fn connection_multi_stream_set_handshake_info(
     connection_id: u32,
