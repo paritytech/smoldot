@@ -76,11 +76,13 @@ export interface Connection {
      * must be called again. If only a substream is shut down, the `onStreamReset` and `onMessage`
      * callbacks must not be called again with that substream.
      *
-     * For WebTransport, a stream whose remote FIN has been received and whose sending side has
-     * been closed with `closeSend` keeps sending its queued writes, within the transport's drain
-     * budget and timeout. On a final connection drop, passing `drainRetiredStreams` lets those
-     * streams finish and returns a promise until the session closes. A shutdown or panic calls
-     * `reset()` to abort immediately, including any drain already in progress.
+     * For WebTransport, a stream whose sending side has been closed with `closeSend` keeps
+     * sending its queued writes and FIN, within the transport's drain budget and timeout, even
+     * if the remote hasn't sent its FIN yet. Its receiving side is cancelled (`STOP_SENDING`). A
+     * stream reset without `closeSend` is aborted. On a final connection drop, passing
+     * `drainRetiredStreams` lets those streams finish and returns a promise until the session
+     * closes. A shutdown or panic calls `reset()` to abort immediately, including any drain
+     * already in progress.
      */
     reset(streamId?: number, drainRetiredStreams?: boolean): void | Promise<void>;
 

@@ -602,12 +602,9 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         stream.finishDraining?.();
         stream.finishDraining = undefined;
         void stream.writer.abort().catch(() => {}).finally(() => stream.writer.releaseLock());
-        if (stream.readClosed) {
-            // A paused read loop may not have reached releaseLock() yet.
-            stream.reader.releaseLock();
-        } else {
+        // Once `readClosed` is set, the read loop has already released the reader.
+        if (!stream.readClosed)
             void stream.reader.cancel().catch(() => {}).finally(() => stream.reader.releaseLock());
-        }
     };
     const stop = (reason?: string) => {
         if (!connectionOpen)
@@ -696,12 +693,8 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         if (direction === 'inbound') inboundStreams.add(id);
         await config.onStreamOpened(id, direction);
         if (!connectionOpen || connectionDropped || !stream.active || stream.draining) return;
-        // FIN or a reset can arrive while onMessage is paused. Record FIN now so a drop
-        // drains queued writes. The read loop delivers FIN to Rust after the last chunk.
-        void stream.reader.closed.then(
-            () => { if (stream.active) stream.readClosed = true; },
-            error => failStream(id, stream, error),
-        );
+        // A reset can arrive while onMessage is paused and no read() is pending.
+        void stream.reader.closed.catch(error => failStream(id, stream, error));
         void stream.writer.closed.catch(() => stopSending(id, stream));
         config.onWritableBytes(windowBytes, id);
         void (async () => {
@@ -819,13 +812,19 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             }
             const stream = streams.get(streamId);
             if (!stream || stream.draining) return;
-            if (!stream.active || !stream.readClosed || !stream.writeClosing ||
+            // Without `closeSend`, the queued writes are an unfinished message: abort them.
+            if (!stream.active || !stream.writeClosing ||
                 drainingStreams.size >= maxDrainingStreams) {
                 disposeStream(streamId, stream);
                 return;
             }
             inboundStreams.delete(streamId);
             stream.draining = true;
+            // Rust will not read this stream again. The peer may still be waiting for the
+            // queued reply before it sends its FIN, so stop its sending half (STOP_SENDING)
+            // and keep ours open until the reply and FIN have gone out.
+            if (!stream.readClosed)
+                void stream.reader.cancel().catch(() => {});
             let complete!: () => void;
             const finished = new Promise<void>(resolve => { complete = resolve; });
             // Bound the wait for a peer that never drains its receive window.

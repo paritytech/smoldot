@@ -473,9 +473,10 @@ test.serial('WebRTC grants no credit when an opened stream is rejected', async t
     t.false(cfg.events.some(event => event[0] === 'credit'));
 });
 
-for (const worker of [false, true]) for (const { name, blocked, unclaimed, paused } of [
+for (const worker of [false, true]) for (const { name, blocked, unclaimed, paused, beforeFin } of [
     { name: 'response', blocked: false, unclaimed: false },
     { name: 'blocked response', blocked: true, unclaimed: false },
+    { name: 'blocked response before the remote FIN', blocked: true, beforeFin: true },
     { name: 'blocked response after FIN during a read pause', blocked: true, paused: true },
     { name: 'response with an unclaimed stream', blocked: false, unclaimed: true },
     { name: 'blocked response with an unclaimed stream', blocked: true, unclaimed: true },
@@ -514,7 +515,9 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed, pause
                     requestReceived.resolve();
                     return 1;
                 }
-                if (wasm.bindings.buffer_size(index) === 0) respondAndDrop(id, stream);
+                // Either the peer's FIN ends the request, or the peer keeps its sending half
+                // open until it has read the response.
+                if ((wasm.bindings.buffer_size(index) === 0) === !beforeFin) respondAndDrop(id, stream);
             },
         });
         t.teardown(() => connection?.reset());
@@ -549,7 +552,8 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed, pause
             raw.controller.enqueue(new Uint8Array(65536));
             await requestReceived.promise;
         }
-        raw.controller.close();
+        if (beforeFin) raw.controller.enqueue(new Uint8Array([1]));
+        else raw.controller.close();
         if (paused) {
             // The browser sees FIN while Rust has paused the reader at the receive window.
             // Rust consumes the request, replies and drops both handles without another poll.
@@ -574,7 +578,9 @@ for (const worker of [false, true]) for (const { name, blocked, unclaimed, pause
         if (blocked) t.false(raw.events.includes('fin'));
         write.resolve();
         await tick();
-        t.deepEqual(raw.events, [[42], 'fin']);
+        // Without the remote FIN, the peer is also told to stop sending.
+        t.deepEqual(raw.events.filter(event => event !== 'cancel'), [[42], 'fin']);
+        t.is(raw.events.includes('cancel'), !!beforeFin);
         t.false(raw.stream.readable.locked);
         if (unclaimed) {
             t.true(unclaimedStream.events.includes('abort'));
@@ -833,6 +839,46 @@ test.serial('write failure after dropping handles closes the session without cal
     await session.closed;
     await tick();
     t.is(cfg.events.length, count);
+});
+
+test.serial('a stream dropped after closeSend sends its reply before the remote FIN', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const writing = deferred();
+    const raw = rawStream(() => writing.promise);
+    await open(connection, session, raw);
+    // The peer waits for the reply before it sends its FIN.
+    connection.send([new Uint8Array([42])], 0);
+    connection.closeSend(0);
+    connection.reset(0);
+    await tick();
+    t.deepEqual(raw.events.filter(Array.isArray), [[42]]);
+    // Nobody reads the stream anymore, so the peer is told to stop sending.
+    t.true(raw.events.includes('cancel'));
+    t.false(raw.events.includes('abort'));
+    const count = cfg.events.length;
+    writing.resolve();
+    await tick();
+    t.is(raw.events.at(-1), 'fin');
+    t.false(raw.events.includes('abort'));
+    t.false(raw.stream.readable.locked);
+    t.is(cfg.events.length, count);
+});
+
+test.serial('a stream dropped without closeSend aborts its queued writes', async t => {
+    const { cfg, connection, session } = await setup(t);
+    const writing = deferred();
+    const raw = rawStream(() => writing.promise);
+    await open(connection, session, raw);
+    raw.controller.close();
+    await tick();
+    connection.send([new Uint8Array([42])], 0);
+    connection.reset(0);
+    await tick();
+    writing.resolve();
+    await tick();
+    t.true(raw.events.includes('abort'));
+    t.false(raw.events.includes('fin'));
+    t.false(cfg.events.some(event => event[0].includes('reset')));
 });
 
 test.serial('outbound streams leave the inbound allowance available', async t => {

@@ -273,10 +273,12 @@ unsafe extern "C" {
     /// Abruptly closes an existing substream of a multi-stream connection. The substream must
     /// currently be in the `Open` state.
     ///
-    /// For raw WebTransport, dropping a stream after remote FIN and `stream_send_close`
-    /// retires its identifier immediately, but the host must finish the queued writes and
-    /// local FIN without further callbacks, within the host's drain budget and timeout. A
-    /// final connection drop waits for these retiring streams before releasing the host session.
+    /// For raw WebTransport, dropping a stream after `stream_send_close` retires its identifier
+    /// immediately, but the host must finish the queued writes and local FIN without further
+    /// callbacks, within the host's drain budget and timeout. This holds even if the remote
+    /// hasn't sent its FIN yet: the host stops reading the stream (`STOP_SENDING`). A stream
+    /// dropped before `stream_send_close` is aborted. A final connection drop waits for the
+    /// retiring streams before releasing the host session.
     ///
     /// Must never be called if [`stream_reset`] has been called on that object in the past.
     ///
