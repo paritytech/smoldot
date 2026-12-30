@@ -1,0 +1,8 @@
+changes:
+  - section: fixed
+    description: |
+      Runtime calls that check whether a storage entry exists no longer fail
+      when the value is longer than 32 bytes. The call proof of the full node
+      holds only the hash of such a value, which is enough to answer the check.
+      Before, smoldot failed the call and banned the peer.
+fixes: [3448]

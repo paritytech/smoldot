@@ -3542,6 +3542,9 @@ async fn runtime_call_single_attempt<TPlat: PlatformRef>(
             executor::runtime_call::RuntimeCall::StorageGet(ref get) => {
                 get.child_trie().map(|c| c.as_ref().to_owned())
             }
+            executor::runtime_call::RuntimeCall::StorageExists(ref get) => {
+                get.child_trie().map(|c| c.as_ref().to_owned())
+            }
             executor::runtime_call::RuntimeCall::ClosestDescendantMerkleValue(ref mv) => {
                 mv.child_trie().map(|c| c.as_ref().to_owned())
             }
@@ -3631,6 +3634,27 @@ async fn runtime_call_single_attempt<TPlat: PlatformRef>(
 
                 let runtime_call_duration_before = platform.now();
                 call = get.inject_value(storage_value.map(|(val, vers)| (iter::once(val), vers)));
+                timing.virtual_machine_call_duration +=
+                    platform.now() - runtime_call_duration_before;
+            }
+            executor::runtime_call::RuntimeCall::StorageExists(get) => {
+                let exists = if let Some(trie_root) = trie_root {
+                    call_proof.storage_value_exists(trie_root, get.key().as_ref())
+                } else {
+                    Ok(false)
+                };
+                let Ok(exists) = exists else {
+                    return (
+                        timing,
+                        Err(SingleRuntimeCallAttemptError::Inaccessible(
+                            RuntimeCallInaccessibleError::MissingProofEntry,
+                        )),
+                    );
+                };
+                timing.proof_access_duration += platform.now() - proof_access_duration_before;
+
+                let runtime_call_duration_before = platform.now();
+                call = get.inject_exists(exists);
                 timing.virtual_machine_call_duration +=
                     platform.now() - runtime_call_duration_before;
             }
@@ -3865,6 +3889,23 @@ async fn handle_storage_on_demand_progress<TPlat: PlatformRef>(
                 .await;
                 return;
             }
+            executor::runtime_call::RuntimeCall::StorageExists(ref get) => {
+                let key = get.key().as_ref().to_vec();
+                let child_trie = get.child_trie().map(|c| c.as_ref().to_vec());
+                start_storage_request(
+                    platform,
+                    log_target,
+                    network_service,
+                    sync_service,
+                    progress_requests,
+                    state,
+                    call,
+                    key,
+                    child_trie,
+                )
+                .await;
+                return;
+            }
             executor::runtime_call::RuntimeCall::ClosestDescendantMerkleValue(ref mv) => {
                 let key: Vec<u8> = trie::nibbles_to_bytes_suffix_extend(mv.key()).collect();
                 let child_trie = mv.child_trie().map(|c| c.as_ref().to_vec());
@@ -3977,6 +4018,34 @@ fn inject_proof_into_call(
                         .inaccessible_errors
                         .push(RuntimeCallInaccessibleError::MissingProofEntry);
                     executor::runtime_call::RuntimeCall::StorageGet(get)
+                }
+            }
+        }
+        executor::runtime_call::RuntimeCall::StorageExists(get) => {
+            let key: Vec<u8> = get.key().as_ref().to_vec();
+            let child_trie = get.child_trie().map(|c| c.as_ref().to_vec());
+            match get_trie_root_for_child_or_main(
+                decoded_proof,
+                &state.block_state_trie_root_hash,
+                child_trie.as_deref(),
+            ) {
+                Ok(Some(trie_root)) => match decoded_proof.storage_value_exists(trie_root, &key) {
+                    Ok(exists) => get.inject_exists(exists),
+                    Err(_) => {
+                        state.failed_attempts += 1;
+                        state
+                            .inaccessible_errors
+                            .push(RuntimeCallInaccessibleError::MissingProofEntry);
+                        executor::runtime_call::RuntimeCall::StorageExists(get)
+                    }
+                },
+                Ok(None) => get.inject_exists(false),
+                Err(_) => {
+                    state.failed_attempts += 1;
+                    state
+                        .inaccessible_errors
+                        .push(RuntimeCallInaccessibleError::MissingProofEntry);
+                    executor::runtime_call::RuntimeCall::StorageExists(get)
                 }
             }
         }

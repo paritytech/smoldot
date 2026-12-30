@@ -158,6 +158,27 @@ fn storage_value_works() {
 }
 
 #[test]
+fn storage_value_exists_works() {
+    let decoded = super::decode_and_verify_proof(super::Config {
+        proof: EXAMPLE_PROOF,
+    })
+    .unwrap();
+
+    assert!(decoded
+        .storage_value_exists(EXAMPLE_PROOF_STATE_ROOT, &hex::decode("9c5d795d0297be56027a4b2464e3339763e6d3c1fb15805edfd024172ea4817d7081542596adb05d6140c170ac479edf7cfd5aa35357590acfe5d11a804d944e").unwrap())
+        .unwrap());
+
+    assert!(!decoded
+        .storage_value_exists(EXAMPLE_PROOF_STATE_ROOT, &hex::decode("9c5d795d0297be56027a4b2464e3339763e6d3c1fb15805edfd024172ea4817d7081542596adb05d6140c170ac479edf7cfd5aa35357590acfe5d11a804d944e25").unwrap())
+        .unwrap());
+
+    assert!(matches!(
+        decoded.storage_value_exists(&[0; 32], &[]),
+        Err(super::IncompleteProofError())
+    ));
+}
+
+#[test]
 fn next_key_works() {
     let decoded = super::decode_and_verify_proof(super::Config {
         proof: EXAMPLE_PROOF,
