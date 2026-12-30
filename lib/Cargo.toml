@@ -41,7 +41,7 @@ blake2-rfc = { version = "0.2.18", default-features = false }
 bs58 = { version = "0.5.1", default-features = false, features = ["alloc"] }
 chacha20 = { version = "0.10.2", default-features = false, features = ["cipher"] }
 derive_more = { version = "2.0", default-features = false, features = ["full"] }
-ed25519-zebra = { version = "4.1.0", default-features = false, features = ["alloc"] }
+ed25519-zebra = { version = "5.0.1", default-features = false, features = ["alloc"] }
 either = { version = "1.9.0", default-features = false }
 fastbloom = { version = "0.17", default-features = false }
 fnv = { version = "1.0.7", default-features = false }
