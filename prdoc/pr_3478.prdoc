@@ -1,0 +1,22 @@
+changes:
+  - section: added
+    description: >-
+      Add raw WebTransport connections to the browser platform, with pinned server
+      certificates and a URL path chosen by the caller. They have no libp2p handshake or
+      framing, and the light client does not dial them yet. The new
+      `ClientOptions.forbidWebTransport` turns them off.
+  - section: changed
+    description: >-
+      Platform implementations must handle the new WebTransport variants of
+      `MultiStreamAddress` and `ConnectionType`. `PlatformRef::connect_multistream` returns
+      `MultiStreamConnection`, replacing `MultiStreamWebRtcConnection`, and
+      `PlatformRef::StreamErrorRef` must implement the new `platform::StreamError` trait, for
+      which an empty `impl` block is enough.
+  - section: changed
+    description: >-
+      `address_parse::multiaddr_to_address` returns multistream addresses as
+      `address_parse::WebRtcAddress`, which converts into `MultiStreamAddress`.
+  - section: fixed
+    description: >-
+      Fix a possible stall in Wasm streams when a read leaves enough buffered bytes for the
+      next protocol step.

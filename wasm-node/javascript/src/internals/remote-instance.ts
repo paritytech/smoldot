@@ -35,6 +35,7 @@ export interface ConnectConfig {
     forbidNonLocalWs: boolean,
     forbidWss: boolean,
     forbidWebRtc: boolean,
+    forbidWebTransport: boolean,
     maxLogLevel: number,
     cpuRateLimit: number,
     portToServer: MessagePort,
@@ -69,7 +70,8 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
         forbidWss: config.forbidWss,
         forbidNonLocalWs: config.forbidNonLocalWs,
         forbidTcp: config.forbidTcp,
-        forbidWebRtc: config.forbidWebRtc
+        forbidWebRtc: config.forbidWebRtc,
+        forbidWebTransport: config.forbidWebTransport
     };
     initialPort.postMessage(initialMessage, [serverToClient]);
     // Note that closing `initialPort` here will lead to the message not being delivered on Firefox
@@ -79,14 +81,38 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
         jsonRpcResponses: new Map<number, string[]>(),
         connections: new Map<number, { ty: "single-stream" } | { ty: "multi-stream", liveStreams: Set<number> }>(),
     };
+    const webTransportConnections = new Set<number>();
+    let nextDeliveryId = 0;
+    // Messages about WebTransport connections that the server hasn't acknowledged yet.
+    const pendingDeliveries = new Map<number, () => void>();
+    // The server acknowledges a message once it has handled or discarded it. For the data of a
+    // stream that Rust has paused, it waits until Rust allows reading the stream again, or until
+    // the stream or its connection is gone. Each stream waits for this acknowledgement before
+    // its next read, so at most one read per stream is in transit.
+    const deliver = (message: ClientToServer & { connectionId: number }) => {
+        const deliveryId = nextDeliveryId++;
+        return new Promise<void>(resolve => {
+            pendingDeliveries.set(deliveryId, resolve);
+            portToServer.postMessage({ ...message, deliveryId });
+        });
+    };
 
     portToServer.onmessage = (messageEvent) => {
         const message = messageEvent.data as ServerToClient;
 
         // Update some local state.
         switch (message.ty) {
+            case 'transport-delivered': {
+                pendingDeliveries.get(message.deliveryId)?.();
+                pendingDeliveries.delete(message.deliveryId);
+                return;
+            }
             case "wasm-panic":
             case "executor-shutdown": {
+                // The server will not acknowledge anything anymore.
+                webTransportConnections.clear();
+                for (const resolve of Array.from(pendingDeliveries.values())) resolve();
+                pendingDeliveries.clear();
                 portToServer.close();
                 initialPort.close();
                 break;
@@ -101,12 +127,14 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
                 break;
             }
             case "new-connection": {
-                state.connections.set(message.connectionId, message.address.ty === "webrtc"
+                if (message.address.ty === 'webtransport') webTransportConnections.add(message.connectionId);
+                state.connections.set(message.connectionId, message.address.ty === "webrtc" || message.address.ty === "webtransport"
                     ? { ty: "multi-stream", liveStreams: new Set() }
                     : { ty: "single-stream" });
                 break;
             }
             case "connection-reset": {
+                webTransportConnections.delete(message.connectionId);
                 // The connection might have been reset locally in the past.
                 if (!state.connections.has(message.connectionId))
                     return;
@@ -128,6 +156,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
                 // ever sent for multi-stream connections.
                 if (connection.ty !== "multi-stream" || !connection.liveStreams.has(message.streamId))
                     return;
+                connection.liveStreams.delete(message.streamId);
                 break;
             }
             case "stream-send": {
@@ -199,6 +228,7 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
         },
 
         connectionReset(connectionId, message) {
+            webTransportConnections.delete(connectionId);
             state.connections.delete(connectionId);
             const msg: ClientToServer = { ty: "connection-reset", connectionId, message };
             portToServer.postMessage(msg);
@@ -210,8 +240,13 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
         },
 
         streamMessage(connectionId, message, streamId) {
-            const msg: ClientToServer = { ty: "stream-message", connectionId, message, streamId };
-            portToServer.postMessage(msg);
+            // Posting a view clones its whole buffer, and the caller may reuse that buffer.
+            const bytes = message.byteOffset === 0 && message.byteLength === message.buffer.byteLength
+                ? message
+                : message.slice();
+            const msg: ClientToServer = { ty: "stream-message", connectionId, message: bytes, streamId };
+            if (webTransportConnections.has(connectionId)) return deliver(msg);
+            return portToServer.postMessage(msg);
         },
 
         streamOpened(connectionId, streamId, direction) {
@@ -220,7 +255,8 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
             if (connection.ty === "multi-stream")
                 connection.liveStreams.add(streamId);
             const msg: ClientToServer = { ty: "stream-opened", connectionId, streamId, direction };
-            portToServer.postMessage(msg);
+            if (webTransportConnections.has(connectionId)) return deliver(msg);
+            return portToServer.postMessage(msg);
         },
 
         streamWritableBytes(connectionId, numExtra, streamId) {
@@ -228,12 +264,18 @@ export async function connectToInstanceServer(config: ConnectConfig): Promise<in
             portToServer.postMessage(msg);
         },
 
-        streamReset(connectionId, streamId, message) {
+        streamSendClosed(connectionId, streamId) {
+            const msg: ClientToServer = { ty: "stream-send-closed", connectionId, streamId };
+            portToServer.postMessage(msg);
+        },
+
+        streamReset(connectionId, streamId, message, code) {
             const connection = state.connections.get(connectionId)!;
             if (connection.ty === "multi-stream")
                 connection.liveStreams.delete(streamId);
-            const msg: ClientToServer = { ty: "stream-reset", connectionId, streamId, message };
-            portToServer.postMessage(msg);
+            const msg: ClientToServer = { ty: "stream-reset", connectionId, streamId, message, code };
+            if (webTransportConnections.has(connectionId)) return deliver(msg);
+            return portToServer.postMessage(msg);
         },
     };
 }
@@ -265,7 +307,7 @@ export interface ServerConfig {
  * instance shuts down.
  */
 export async function startInstanceServer(config: ServerConfig, initPortToClient: MessagePort): Promise<Promise<void>> {
-    const { serverToClient: portToClient, wasmModule, maxLogLevel, cpuRateLimit, forbidTcp, forbidWs, forbidWss, forbidNonLocalWs, forbidWebRtc } =
+    const { serverToClient: portToClient, wasmModule, maxLogLevel, cpuRateLimit, forbidTcp, forbidWs, forbidWss, forbidNonLocalWs, forbidWebRtc, forbidWebTransport } =
         await new Promise<InitialMessage>((resolve) => {
             initPortToClient.onmessage = (event) => resolve(event.data);
         });
@@ -318,7 +360,7 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
                 return;
             }
             case "new-connection": {
-                state.connections.set(event.connectionId, event.address.ty === "webrtc"
+                state.connections.set(event.connectionId, event.address.ty === "webrtc" || event.address.ty === "webtransport"
                     ? { ty: "multi-stream", liveStreams: new Set() }
                     : { ty: "single-stream" });
                 break;
@@ -349,14 +391,13 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
         forbidNonLocalWs,
         forbidWss,
         forbidWebRtc,
+        forbidWebTransport,
         cpuRateLimit,
         maxLogLevel,
         ...config
     }, wasmModule, eventsCallback);
 
-    portToClient.onmessage = (messageEvent) => {
-        const message = messageEvent.data as ClientToServer;
-
+    const handleMessage = (message: ClientToServer) => {
         switch (message.ty) {
             case "add-chain": {
                 state.instance!.addChain(message.chainSpec, message.databaseContent, message.potentialRelayChains, message.disableJsonRpc, message.jsonRpcMaxPendingRequests, message.jsonRpcMaxSubscriptions, message.statementStoreMaxSeenStatements, message.statementStoreFalsePositiveRate, message.statementStoreAffinityUpdateIntervalMs, message.maxPendingTransactions);
@@ -390,6 +431,7 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
                 // The connection might have been reset locally in the past.
                 if (!state.connections.has(message.connectionId))
                     return;
+                state.connections.delete(message.connectionId);
                 state.instance!.connectionReset(message.connectionId, message.message);
                 break;
             }
@@ -410,8 +452,8 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
                 // checked above, matters.
                 if (connection.ty === "multi-stream" && !connection.liveStreams.has(message.streamId!))
                     return;
-                state.instance!.streamMessage(message.connectionId, message.message, message.streamId);
-                break;
+                // A promise means that Rust has paused reading the stream until it resolves.
+                return state.instance!.streamMessage(message.connectionId, message.message, message.streamId);
             }
             case "stream-opened": {
                 // The connection might have been reset locally in the past.
@@ -435,6 +477,12 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
                 state.instance!.streamWritableBytes(message.connectionId, message.numExtra, message.streamId);
                 break;
             }
+            case "stream-send-closed": {
+                const connection = state.connections.get(message.connectionId);
+                if (connection?.ty === "multi-stream" && connection.liveStreams.has(message.streamId))
+                    state.instance!.streamSendClosed(message.connectionId, message.streamId);
+                break;
+            }
             case "stream-reset": {
                 // The connection might have been reset locally in the past.
                 const connection = state.connections.get(message.connectionId);
@@ -445,8 +493,26 @@ export async function startInstanceServer(config: ServerConfig, initPortToClient
                 if (connection.ty !== "multi-stream" || !connection.liveStreams.has(message.streamId))
                     return;
                 connection.liveStreams.delete(message.streamId);
-                state.instance!.streamReset(message.connectionId, message.streamId, message.message);
+                state.instance!.streamReset(message.connectionId, message.streamId, message.message, message.code);
                 break;
+            }
+        }
+    };
+
+    portToClient.onmessage = (messageEvent) => {
+        const message = messageEvent.data as ClientToServer;
+        // A promise means that Rust has paused reading the stream until it resolves. The
+        // acknowledgement is what lets the client read the stream again, so it waits as well.
+        let paused: void | Promise<void> = undefined;
+        try {
+            paused = handleMessage(message);
+        } finally {
+            if (message.deliveryId !== undefined) {
+                const ack: ServerToClient = { ty: 'transport-delivered', deliveryId: message.deliveryId };
+                if (paused instanceof Promise)
+                    void paused.then(() => portToClient.postMessage(ack));
+                else
+                    portToClient.postMessage(ack);
             }
         }
     };
@@ -462,22 +528,25 @@ type InitialMessage = {
     forbidNonLocalWs: boolean,
     forbidWss: boolean,
     forbidWebRtc: boolean,
+    forbidWebTransport: boolean,
     maxLogLevel: number,
     cpuRateLimit: number,
 };
 
 type ServerToClient = Exclude<instance.Event, { ty: "json-rpc-responses-non-empty", chainId: number }> |
+{ ty: 'transport-delivered', deliveryId: number } |
 { ty: "json-rpc-response", chainId: number, response: string };
 
-type ClientToServer =
+type ClientToServer = { deliveryId?: number } & (
     { ty: "add-chain", chainSpec: string, databaseContent: string, potentialRelayChains: number[], disableJsonRpc: boolean, jsonRpcMaxPendingRequests: number, jsonRpcMaxSubscriptions: number, statementStoreMaxSeenStatements: number, statementStoreFalsePositiveRate: number, statementStoreAffinityUpdateIntervalMs: number, maxPendingTransactions: number } |
     { ty: "remove-chain", chainId: number } |
     { ty: "request", chainId: number, request: string } |
     { ty: "accept-more-json-rpc-answers", chainId: number } |
     { ty: "shutdown" } |
     { ty: "connection-reset", connectionId: number, message: string } |
-    { ty: "connection-multistream-set-info", connectionId: number, info: { handshake: 'webrtc', localTlsCertificateSha256: Uint8Array } } |
+    { ty: "connection-multistream-set-info", connectionId: number, info: instance.MultistreamHandshakeInfo } |
     { ty: "stream-message", connectionId: number, streamId?: number, message: Uint8Array } |
     { ty: "stream-opened", connectionId: number, streamId: number, direction: "inbound" | "outbound" } |
     { ty: "stream-writable-bytes", connectionId: number, streamId?: number, numExtra: number } |
-    { ty: "stream-reset", connectionId: number, streamId: number, message: string };
+    { ty: "stream-send-closed", connectionId: number, streamId: number } |
+    { ty: "stream-reset", connectionId: number, streamId: number, message: string, code?: number });
