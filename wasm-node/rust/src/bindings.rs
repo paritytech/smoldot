@@ -213,8 +213,10 @@ unsafe extern "C" {
     /// - `18`: WebRTC connection, with a port, a domain name, and a remote certificate hash.
     ///   WebRTC requires a literal IP address, and the host is responsible for resolving the
     ///   domain name itself.
-    /// - `20`: WebTransport/IPv4, with a port, certificate hashes, and an IPv4 address.
-    /// - `21`: WebTransport/IPv6, with a port, certificate hashes, and an IPv6 address.
+    /// - `20`: WebTransport/IPv4, with a port, certificate hashes, a URL path, and an IPv4
+    ///   address.
+    /// - `21`: WebTransport/IPv6, with a port, certificate hashes, a URL path, and an IPv6
+    ///   address.
     ///
     /// WebTransport exposes raw bidirectional streams without a libp2p handshake or framing.
     /// Unsupported hosts must report failure asynchronously through [`connection_reset`].

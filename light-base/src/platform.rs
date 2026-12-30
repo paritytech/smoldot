@@ -521,6 +521,8 @@ pub enum MultiStreamAddress<'a> {
         ip: IpAddr,
         /// UDP port to connect to.
         port: u16,
+        /// Path of the URL of the session, including the query if any. Must start with `/`.
+        path: &'a str,
         /// Non-empty list of SHA-256 hashes of acceptable DER server certificates.
         cert_hashes: &'a [[u8; 32]],
     },

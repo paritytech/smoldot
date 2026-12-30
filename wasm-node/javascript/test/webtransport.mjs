@@ -67,7 +67,7 @@ function config() {
     const events = [];
     return {
         events,
-        address: { ty: 'webtransport', ip: '127.0.0.1', port: 40000, certHashes: [new Uint8Array(32).fill(7)] },
+        address: { ty: 'webtransport', ip: '127.0.0.1', port: 40000, path: '/', certHashes: [new Uint8Array(32).fill(7)] },
         onMultistreamHandshakeInfo: info => events.push(['handshake-info', info]),
         onConnectionReset: reason => events.push(['reset', reason]),
         onStreamOpened: (id, direction) => events.push(['open', id, direction]),
@@ -127,10 +127,15 @@ async function open(connection, session, raw) {
     await tick();
 }
 
-// A WebTransport address in the Rust ABI: tag, port 40000, one 32-byte hash per fill byte, IP.
-function encodeWebTransportAddress(ip = '127.0.0.1', tag = 20, fills = [7]) {
+// A WebTransport address in the Rust ABI: tag, port 40000, one 32-byte hash per fill byte,
+// path, IP.
+function encodeWebTransportAddress(ip = '127.0.0.1', tag = 20, fills = [7], path = '/') {
     const count = [fills.length, 0, 0, 0];
-    return new Uint8Array([tag, 0x9c, 0x40, ...count, ...fills.flatMap(fill => new Array(32).fill(fill)), ...new TextEncoder().encode(ip)]);
+    const pathBytes = new TextEncoder().encode(path);
+    return new Uint8Array([
+        tag, 0x9c, 0x40, ...count, ...fills.flatMap(fill => new Array(32).fill(fill)),
+        pathBytes.length, 0, 0, 0, ...pathBytes, ...new TextEncoder().encode(ip),
+    ]);
 }
 
 const instanceConfig = { maxLogLevel: 0, cpuRateLimit: 1, performanceNow: () => 0 };
@@ -180,9 +185,11 @@ async function startInstance(t, wasm, worker, eventCallback) {
 
 test('address decoding copies certificate hashes; handshake tags match Rust', t => {
     for (const [ip, tag] of [['127.0.0.1', 20], ['::1', 21]]) {
-        const bytes = encodeWebTransportAddress(ip, tag, [7, 9]);
+        // Keep these vectors in sync with `address_abi_vectors` in rust/src/platform.rs.
+        const bytes = encodeWebTransportAddress(ip, tag, [7, 9], '/a?b');
+        t.deepEqual([...bytes.subarray(71)], [4, 0, 0, 0, ...new TextEncoder().encode('/a?b' + ip)]);
         const decoded = decodeWebTransportAddress(bytes);
-        t.deepEqual(decoded, { ty: 'webtransport', ip, port: 40000, certHashes: [new Uint8Array(32).fill(7), new Uint8Array(32).fill(9)] });
+        t.deepEqual(decoded, { ty: 'webtransport', ip, port: 40000, path: '/a?b', certHashes: [new Uint8Array(32).fill(7), new Uint8Array(32).fill(9)] });
         bytes.fill(0);
         t.is(decoded.certHashes[0][0], 7);
     }
@@ -192,8 +199,14 @@ test('address decoding copies certificate hashes; handshake tags match Rust', t 
 
 test('rejects malformed WebTransport addresses and handshake metadata', t => {
     const valid = encodeWebTransportAddress();
-    for (let length = 0; length < 40; length++)
+    for (let length = 0; length < valid.length; length++)
         t.throws(() => decodeWebTransportAddress(valid.slice(0, length)));
+    // The path is appended to the host and port, and must not be able to replace them.
+    for (const path of ['', 'a', '@example.org/'])
+        t.throws(() => decodeWebTransportAddress(encodeWebTransportAddress('127.0.0.1', 20, [7], path)));
+    const pathTooLong = valid.slice();
+    new DataView(pathTooLong.buffer).setUint32(39, 0xffffffff, true);
+    t.throws(() => decodeWebTransportAddress(pathTooLong));
     for (const count of [0, 2, 0xffffffff]) {
         const invalid = valid.slice();
         new DataView(invalid.buffer).setUint32(3, count, true);
@@ -204,14 +217,15 @@ test('rejects malformed WebTransport addresses and handshake metadata', t => {
     t.throws(() => encodeMultistreamHandshakeInfo({ handshake: 'webrtc', localTlsCertificateSha256: new Uint8Array(31) }));
 });
 
-test.serial('passes certificate hashes and IPv6 URL; remote FIN leaves sending open', async t => {
+test.serial('passes certificate hashes, path and IPv6 URL; remote FIN leaves sending open', async t => {
     const cfg = config();
     cfg.address.ip = '::1';
+    cfg.address.path = '/.well-known/libp2p-webtransport?type=noise';
     const { connection, sessions } = start(t, cfg);
     await tick();
     const session = sessions[0];
     t.deepEqual(cfg.events, [['handshake-info', { handshake: 'webtransport' }]]);
-    t.is(session.url, 'https://[::1]:40000/');
+    t.is(session.url, 'https://[::1]:40000/.well-known/libp2p-webtransport?type=noise');
     t.is(session.options.serverCertificateHashes[0].algorithm, 'sha-256');
     t.deepEqual(new Uint8Array(session.options.serverCertificateHashes[0].value), cfg.address.certHashes[0]);
     session.readyControl.resolve();
@@ -424,7 +438,7 @@ test.serial('local instance decodes transport tags, handshake metadata and FIN',
     newConnection(wasm, 5, encodeWebTransportAddress(), 200);
     t.deepEqual(events.filter(event => event.ty === 'new-connection'), [
         { ty: 'new-connection', connectionId: 1, address: { ty: 'webrtc', targetPort: 40000, hostname: 'example.com', family: 4, remoteTlsCertificateSha256: new Uint8Array(32).fill(7) } },
-        { ty: 'new-connection', connectionId: 5, address: { ty: 'webtransport', ip: '127.0.0.1', port: 40000, certHashes: [new Uint8Array(32).fill(7)] } },
+        { ty: 'new-connection', connectionId: 5, address: { ty: 'webtransport', ip: '127.0.0.1', port: 40000, path: '/', certHashes: [new Uint8Array(32).fill(7)] } },
     ]);
     t.throws(() => decodeWebTransportAddress(dns));
     instance.connectionMultiStreamSetHandshakeInfo(5, { handshake: 'webtransport' });

@@ -729,7 +729,7 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         if (address.certHashes.length === 0 || address.certHashes.some(hash => hash.length !== 32))
             throw new Error('WebTransport requires SHA-256 certificate hashes');
         const host = address.ip.includes(':') ? '[' + address.ip + ']' : address.ip;
-        transport = new WebTransport('https://' + host + ':' + address.port + '/', {
+        transport = new WebTransport('https://' + host + ':' + address.port + address.path, {
             serverCertificateHashes: address.certHashes.map(hash => ({ algorithm: 'sha-256', value: hash.slice().buffer })),
         });
         void transport.closed.then(() => stop('WebTransport session closed'), error => stop(errorMessage(error)));

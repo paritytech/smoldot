@@ -51,7 +51,7 @@ const PAYLOAD = [new Uint8Array([1, 2, 3])];
 test("WebTransport worker bridge preserves half-close and filters reset stream zero", async (t) => {
   const ctx = await setup();
   t.teardown(ctx.close);
-  await withConnection(ctx, { ty: 'webtransport', ip: '127.0.0.1', port: 40000, certHashes: [new Uint8Array(32)] }, [0]);
+  await withConnection(ctx, { ty: 'webtransport', ip: '127.0.0.1', port: 40000, path: '/', certHashes: [new Uint8Array(32)] }, [0]);
   ctx.instance.connectionMultiStreamSetHandshakeInfo(1, { handshake: 'webtransport' });
   await ctx.instance.streamMessage(1, new Uint8Array(0), 0);
   ctx.serverPort.postMessage({ ty: 'stream-send', connectionId: 1, streamId: 0, data: PAYLOAD });
@@ -71,7 +71,7 @@ test("WebTransport worker bridge preserves half-close and filters reset stream z
 test("WebTransport worker bridge forwards optional reset codes", async (t) => {
   const ctx = await setup();
   t.teardown(ctx.close);
-  await withConnection(ctx, { ty: 'webtransport', ip: '127.0.0.1', port: 40000, certHashes: [new Uint8Array(32)] }, [0, 1]);
+  await withConnection(ctx, { ty: 'webtransport', ip: '127.0.0.1', port: 40000, path: '/', certHashes: [new Uint8Array(32)] }, [0, 1]);
   await ctx.instance.streamReset(1, 0, 'Received RESET_STREAM.', 6);
   await ctx.instance.streamReset(1, 1, 'Error in input stream');
   const resets = ctx.received.filter((message) => message.ty === 'stream-reset');

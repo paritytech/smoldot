@@ -75,7 +75,7 @@ export type Event =
     { ty: "stream-send-close", connectionId: number, streamId?: number };
 
 export type ParsedMultiaddr =
-    { ty: "webtransport", ip: string, port: number, certHashes: Uint8Array[] } |
+    { ty: "webtransport", ip: string, port: number, path: string, certHashes: Uint8Array[] } |
     { ty: "tcp", hostname: string, port: number } |
     { ty: "websocket", url: string } |
     { ty: "webrtc", targetPort: number, ipVersion: 4 | 6, targetIp: string, remoteTlsCertificateSha256: Uint8Array } |
@@ -93,10 +93,18 @@ export function decodeWebTransportAddress(bytes: Uint8Array): Extract<ParsedMult
         throw new Error('Invalid WebTransport address header');
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const count = view.getUint32(3, true);
-    const ipOffset = 7 + count * 32;
-    if (count === 0 || ipOffset >= bytes.length)
+    const pathOffset = 7 + count * 32 + 4;
+    if (count === 0 || pathOffset > bytes.length)
         throw new Error('Invalid WebTransport certificate hashes');
-    const ip = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(ipOffset));
+    const ipOffset = pathOffset + view.getUint32(pathOffset - 4, true);
+    if (ipOffset >= bytes.length)
+        throw new Error('Invalid WebTransport path');
+    const decoder = new TextDecoder('utf-8', { fatal: true });
+    // The path is appended to the URL's host and port, which it must not be able to change.
+    const path = decoder.decode(bytes.subarray(pathOffset, ipOffset));
+    if (!path.startsWith('/'))
+        throw new Error('Invalid WebTransport path');
+    const ip = decoder.decode(bytes.subarray(ipOffset));
     if (bytes[0] === 20) {
         const parts = ip.split('.');
         if (parts.length !== 4 || parts.some(part => !/^(0|[1-9][0-9]{0,2})$/.test(part) || Number(part) > 255))
@@ -108,7 +116,7 @@ export function decodeWebTransportAddress(bytes: Uint8Array): Extract<ParsedMult
         new URL('https://[' + ip + ']/');
     }
     const certHashes = Array.from({ length: count }, (_, i) => bytes.slice(7 + i * 32, 39 + i * 32));
-    return { ty: 'webtransport', ip, port: view.getUint16(1, false), certHashes };
+    return { ty: 'webtransport', ip, port: view.getUint16(1, false), path, certHashes };
 }
 
 export function encodeMultistreamHandshakeInfo(info: MultistreamHandshakeInfo): Uint8Array {

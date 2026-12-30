@@ -429,10 +429,11 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
             smoldot_light::platform::MultiStreamAddress::WebTransport {
                 ip,
                 port,
+                path,
                 cert_hashes,
             } => (
                 true,
-                encode_webtransport_address(ip, port, cert_hashes).unwrap_or_default(),
+                encode_webtransport_address(ip, port, path, cert_hashes).unwrap_or_default(),
             ),
         };
 
@@ -451,7 +452,7 @@ impl smoldot_light::platform::PlatformRef for PlatformRef {
                 accept_substreams: true,
                 inner: if encoded_address.is_empty() {
                     ConnectionInner::Reset {
-                        _message: "WebTransport requires a non-empty certificate hash list".into(),
+                        _message: "Invalid WebTransport path or certificate hash list".into(),
                         connection_handles_alive: 1,
                     }
                 } else {
@@ -873,16 +874,26 @@ impl Drop for StreamWrapper {
 
 pub(crate) struct MultiStreamWrapper(u32);
 
-fn encode_webtransport_address(ip: IpAddr, port: u16, hashes: &[[u8; 32]]) -> Option<Vec<u8>> {
-    if hashes.is_empty() {
+fn encode_webtransport_address(
+    ip: IpAddr,
+    port: u16,
+    path: &str,
+    hashes: &[[u8; 32]],
+) -> Option<Vec<u8>> {
+    // The host appends the path to the scheme, address and port. Without the leading `/`, the
+    // path could change which host the URL designates.
+    if hashes.is_empty() || !path.starts_with('/') {
         return None;
     }
     let count = u32::try_from(hashes.len()).ok()?;
+    let path_len = u32::try_from(path.len()).ok()?;
     Some(
         iter::once(if ip.is_ipv4() { 20 } else { 21 })
             .chain(port.to_be_bytes())
             .chain(count.to_le_bytes())
             .chain(hashes.iter().flatten().copied())
+            .chain(path_len.to_le_bytes())
+            .chain(path.bytes())
             .chain(ip.to_string().bytes())
             .collect(),
     )
@@ -1508,16 +1519,26 @@ mod webtransport_tests {
     fn address_abi_vectors() {
         // Keep these vectors in sync with javascript/test/webtransport.mjs.
         for (ip, tag) in [("127.0.0.1", 20), ("::1", 21)] {
-            let encoded =
-                encode_webtransport_address(ip.parse().unwrap(), 40000, &[[7; 32], [9; 32]])
-                    .unwrap();
+            let encoded = encode_webtransport_address(
+                ip.parse().unwrap(),
+                40000,
+                "/a?b",
+                &[[7; 32], [9; 32]],
+            )
+            .unwrap();
             let mut expected = vec![tag, 0x9c, 0x40, 2, 0, 0, 0];
             expected.extend([7; 32]);
             expected.extend([9; 32]);
+            expected.extend([4, 0, 0, 0]);
+            expected.extend(b"/a?b");
             expected.extend(ip.bytes());
             assert_eq!(encoded, expected);
         }
-        assert!(encode_webtransport_address("::1".parse().unwrap(), 40000, &[]).is_none());
+        let ip = "::1".parse().unwrap();
+        assert!(encode_webtransport_address(ip, 40000, "/", &[]).is_none());
+        for path in ["", "a", "@example.org/"] {
+            assert!(encode_webtransport_address(ip, 40000, path, &[[7; 32]]).is_none());
+        }
     }
 
     #[test]
