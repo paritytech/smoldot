@@ -1,0 +1,15 @@
+changes:
+  - section: fixed
+    description: |
+      `system_health` and the other JSON-RPC functions that go through the
+      runtime service now answer while the chain is still bootstrapping.
+      Before, they hung until the sync had picked between warp sync and
+      following finality, which takes 30 seconds without peers and can take
+      minutes while a warp sync runs over a slow network.
+  - section: fixed
+    description: |
+      The "GrandPa warp sync idle" warning no longer repeats every 10 seconds
+      once the chain has bootstrapped by following finality, and the block
+      hash in the warp sync warnings no longer starts with `0x0x`.
+fixes: []
+related: []

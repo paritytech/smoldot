@@ -964,6 +964,7 @@ async fn run_background<TPlat: PlatformRef>(
             runtimes: slab::Slab::with_capacity(2),
             pending_subscriptions: VecDeque::with_capacity(8),
             blocks_stream: None,
+            subscribing: None,
             runtime_downloads: stream::FuturesUnordered::new(),
             progress_runtime_call_requests: stream::FuturesUnordered::new(),
         }
@@ -976,6 +977,7 @@ async fn run_background<TPlat: PlatformRef>(
 
         enum WakeUpReason<TPlat: PlatformRef> {
             MustSubscribe,
+            Subscribed(sync_service::SubscribeAll),
             StartDownload(async_tree::AsyncOpId, async_tree::NodeIndex),
             TreeAdvanceFinalizedKnown(async_tree::OutputUpdate<Block, Arc<Runtime>>),
             TreeAdvanceFinalizedUnknown(async_tree::OutputUpdate<Block, Option<Arc<Runtime>>>),
@@ -1004,6 +1006,7 @@ async fn run_background<TPlat: PlatformRef>(
             let finalized_block_known =
                 matches!(background.tree, Tree::FinalizedBlockRuntimeKnown { .. });
             let num_runtime_downloads = background.runtime_downloads.len();
+            let subscribed = background.blocks_stream.is_some();
             let any_subscription = match &background.tree {
                 Tree::FinalizedBlockRuntimeKnown {
                     all_blocks_subscriptions,
@@ -1040,7 +1043,10 @@ async fn run_background<TPlat: PlatformRef>(
                     // Note that subscriptions to the runtime service aren't destroyed when the
                     // sync service subscriptions is lost but when the sync service is
                     // resubscribed.
-                    WakeUpReason::MustSubscribe
+                    match background.subscribing.as_mut() {
+                        None => WakeUpReason::MustSubscribe,
+                        Some(subscribing) => WakeUpReason::Subscribed(subscribing.await),
+                    }
                 } else {
                     future::pending().await
                 }
@@ -1075,8 +1081,10 @@ async fn run_background<TPlat: PlatformRef>(
             .or(async {
                 loop {
                     // There might be a new runtime download to start.
-                    // Don't download more than 2 runtimes at a time.
-                    let wait = if num_runtime_downloads < 2 {
+                    // Don't download more than 2 runtimes at a time, nor before the sync service
+                    // has said which blocks the tree holds: until then it holds genesis, whose
+                    // state the peers may have pruned.
+                    let wait = if num_runtime_downloads < 2 && subscribed {
                         // Grab what to download. If there's nothing more to download, do nothing.
                         let async_op = match &mut background.tree {
                             Tree::FinalizedBlockRuntimeKnown { tree, .. } => {
@@ -1470,11 +1478,17 @@ async fn run_background<TPlat: PlatformRef>(
 
                 // The buffer size should be large enough so that, if the CPU is busy, it
                 // doesn't become full before the execution of the runtime service resumes.
-                // Note that this `await` freezes the entire runtime service background task.
-                // The sync service returns promptly except for the first call after startup,
-                // which may block until the bootstrap mode commits (see
-                // `SyncService::subscribe_all`).
-                let subscription = background.sync_service.subscribe_all(32, true).await;
+                // The first call after startup may only return once the bootstrap mode commits
+                // (see `SyncService::subscribe_all`), so the background task keeps serving
+                // messages meanwhile.
+                let sync_service = background.sync_service.clone();
+                background.subscribing = Some(Box::pin(async move {
+                    sync_service.subscribe_all(32, true).await
+                }));
+            }
+
+            WakeUpReason::Subscribed(subscription) => {
+                background.subscribing = None;
 
                 log!(
                     &background.platform,
@@ -2996,6 +3010,10 @@ struct Background<TPlat: PlatformRef> {
 
     /// Stream of notifications coming from the sync service. `None` if not subscribed yet.
     blocks_stream: Option<Pin<Box<dyn Stream<Item = sync_service::Notification> + Send>>>,
+
+    /// Subscription to the sync service in progress, while [`Background::blocks_stream`] is
+    /// `None`.
+    subscribing: Option<future::BoxFuture<'static, sync_service::SubscribeAll>>,
 
     /// List of runtimes currently being downloaded from the network.
     /// For each item, the download id, storage value of `:code`, storage value of `:heappages`,

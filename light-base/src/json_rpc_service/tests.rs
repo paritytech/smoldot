@@ -28,8 +28,10 @@ use alloc::{format, string::ToString as _, sync::Arc, vec::Vec};
 use core::{iter, num::NonZero, time::Duration};
 use futures_lite::FutureExt as _;
 
-/// A client with a relay chain and no peer, and the chain's JSON-RPC responses.
-fn client_without_peers() -> (
+/// A client with a relay chain of the given id and no peer, and the chain's JSON-RPC responses.
+fn client_without_peers(
+    id: &str,
+) -> (
     Client<Arc<DefaultPlatform>>,
     ChainId,
     JsonRpcResponses<Arc<DefaultPlatform>>,
@@ -37,6 +39,7 @@ fn client_without_peers() -> (
     let mut specification: serde_json::Value =
         serde_json::from_str(include_str!("../../../demo-chain-specs/paseo.json")).unwrap();
     specification["bootNodes"] = serde_json::Value::Array(Vec::new());
+    specification["id"] = id.into();
 
     let mut client = Client::new(DefaultPlatform::new("smoldot-test".into(), "0".into()));
     let AddChainSuccess {
@@ -74,7 +77,7 @@ async fn next_message(responses: &mut JsonRpcResponses<Arc<DefaultPlatform>>) ->
 fn chain_head_storage_gives_back_every_slot() {
     smol::block_on(
         async {
-            let (mut client, chain_id, mut responses) = client_without_peers();
+            let (mut client, chain_id, mut responses) = client_without_peers("paseo");
 
             client
                 .json_rpc_request(
@@ -141,6 +144,107 @@ fn chain_head_storage_gives_back_every_slot() {
         }
         .or(async {
             smol::Timer::after(Duration::from_secs(60)).await;
+            panic!("timeout")
+        }),
+    );
+}
+
+/// `system_health` reports on the sync, so it must answer while the sync service is still deciding
+/// how to sync, which without a peer lasts until `MODE_DECISION_TIMEOUT`, 30 seconds.
+#[test]
+fn system_health_answers_before_the_sync_mode_is_decided() {
+    smol::block_on(
+        async {
+            let (mut client, chain_id, mut responses) = client_without_peers("paseo");
+
+            client
+                .json_rpc_request(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"chainHead_v1_follow","params":[false]}"#,
+                    chain_id,
+                )
+                .unwrap();
+            client
+                .json_rpc_request(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"system_health","params":[]}"#,
+                    chain_id,
+                )
+                .unwrap();
+            loop {
+                let message = next_message(&mut responses).await;
+                if message["id"] == 2 {
+                    assert_eq!(message["result"]["isSyncing"], true, "{message}");
+                    assert_eq!(message["result"]["peers"], 0, "{message}");
+                    break;
+                }
+            }
+        }
+        .or(async {
+            smol::Timer::after(Duration::from_secs(10)).await;
+            panic!("timeout")
+        }),
+    );
+}
+
+/// Debug logs of the targets that end with `-runtime-download-test`.
+static RUNTIME_DOWNLOAD_TEST_LOGS: std::sync::Mutex<Vec<String>> =
+    std::sync::Mutex::new(Vec::new());
+
+struct TestLogger;
+
+impl log::Log for TestLogger {
+    fn enabled(&self, _: &log::Metadata) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record) {
+        if record.target().ends_with("-runtime-download-test") {
+            RUNTIME_DOWNLOAD_TEST_LOGS
+                .lock()
+                .unwrap()
+                .push(format!("{}", record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Until the sync service reports its blocks, the runtime service only knows of the genesis
+/// block, which a peer that pruned it can't serve: asking for its runtime gets the peer banned.
+#[test]
+fn no_runtime_download_before_the_sync_mode_is_decided() {
+    let _ = log::set_logger(&TestLogger);
+    log::set_max_level(log::LevelFilter::Debug);
+
+    smol::block_on(
+        async {
+            let (mut client, chain_id, mut responses) =
+                client_without_peers("runtime-download-test");
+
+            client
+                .json_rpc_request(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"chainHead_v1_follow","params":[false]}"#,
+                    chain_id,
+                )
+                .unwrap();
+            client
+                .json_rpc_request(
+                    r#"{"jsonrpc":"2.0","id":2,"method":"system_health","params":[]}"#,
+                    chain_id,
+                )
+                .unwrap();
+            while next_message(&mut responses).await["id"] != 2 {}
+            smol::Timer::after(Duration::from_secs(1)).await;
+
+            let logs = RUNTIME_DOWNLOAD_TEST_LOGS.lock().unwrap();
+            assert!(
+                !logs
+                    .iter()
+                    .any(|log| log.starts_with("block-runtime-download-start")),
+                "{logs:?}"
+            );
+        }
+        .or(async {
+            smol::Timer::after(Duration::from_secs(10)).await;
             panic!("timeout")
         }),
     );
