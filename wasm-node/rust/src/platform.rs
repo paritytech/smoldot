@@ -1039,7 +1039,7 @@ impl Connection {
             unreachable!();
         };
         if self.webtransport && matches!(direction, SubstreamDirection::Inbound) {
-            if inbound_webtransport_streams.len() >= 64 {
+            if inbound_webtransport_streams.len() >= WEBTRANSPORT_MAX_INBOUND_STREAMS {
                 return false;
             }
             inbound_webtransport_streams.insert(stream_id);
@@ -1108,6 +1108,11 @@ struct Stream {
     /// queued.
     something_happened: event_listener::Event,
 }
+
+/// Maximum number of streams opened by the remote that a WebTransport connection holds at once.
+/// A stream counts from the moment the host reports it until its handle is dropped. Streams
+/// over the limit are reset.
+const WEBTRANSPORT_MAX_INBOUND_STREAMS: usize = 64;
 
 /// Size of the host's reads of a WebTransport stream, and so the largest message it delivers.
 const WEBTRANSPORT_MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -1752,12 +1757,13 @@ mod webtransport_tests {
             inner: initial_multistream_state(true),
             something_happened: event_listener::Event::new(),
         };
-        for id in 0..64 {
+        let limit = u32::try_from(WEBTRANSPORT_MAX_INBOUND_STREAMS).unwrap();
+        for id in 0..limit {
             assert!(connection.queue_opened_substream(id, SubstreamDirection::Outbound));
-            assert!(connection.queue_opened_substream(64 + id, SubstreamDirection::Inbound));
+            assert!(connection.queue_opened_substream(limit + id, SubstreamDirection::Inbound));
         }
-        assert!(!connection.queue_opened_substream(128, SubstreamDirection::Inbound));
-        assert!(connection.queue_opened_substream(129, SubstreamDirection::Outbound));
+        assert!(!connection.queue_opened_substream(2 * limit, SubstreamDirection::Inbound));
+        assert!(connection.queue_opened_substream(2 * limit + 1, SubstreamDirection::Outbound));
     }
 
     #[test]

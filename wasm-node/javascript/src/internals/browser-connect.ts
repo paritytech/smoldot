@@ -568,7 +568,6 @@ function connectWebTransport(config: ConnectionConfig): Connection {
         throw new Error('Wrong connection type');
     const address = config.address;
     const windowBytes = 64 * 1024;
-    const maxInboundStreams = 64;
     // Each retiring stream can still hold up to one send window.
     const maxDrainingStreams = 64;
     type Stream = {
@@ -590,14 +589,12 @@ function connectWebTransport(config: ConnectionConfig): Connection {
     let incoming: ReadableStreamDefaultReader<WebTransportBidirectionalStream> | undefined;
     let nextStreamId = 0;
     let opensWaitingForCredit = 0;
-    const inboundStreams = new Set<number>();
     const drainingStreams = new Set<Promise<void>>();
     const streams = new Map<number, Stream>();
     const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
     const disposeStream = (id: number, stream: Stream) => {
         if (!streams.delete(id)) return;
-        inboundStreams.delete(id);
         stream.active = false;
         stream.finishDraining?.();
         stream.finishDraining = undefined;
@@ -668,10 +665,6 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             discardStream(raw);
             return;
         }
-        if (direction === 'inbound' && inboundStreams.size >= maxInboundStreams) {
-            discardStream(raw);
-            return;
-        }
         if (nextStreamId > 0xffffffff) {
             discardStream(raw);
             stop('WebTransport stream identifier limit reached');
@@ -690,7 +683,6 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             pendingWrites: Promise.resolve(),
         };
         streams.set(id, stream);
-        if (direction === 'inbound') inboundStreams.add(id);
         await config.onStreamOpened(id, direction);
         if (!connectionOpen || connectionDropped || !stream.active || stream.draining) return;
         // A reset can arrive while onMessage is paused and no read() is pending.
@@ -822,7 +814,6 @@ function connectWebTransport(config: ConnectionConfig): Connection {
                 disposeStream(streamId, stream);
                 return;
             }
-            inboundStreams.delete(streamId);
             stream.draining = true;
             // Rust will not read this stream again. The peer may still be waiting for the
             // queued reply before it sends its FIN, so stop its sending half (STOP_SENDING)

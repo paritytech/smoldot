@@ -616,6 +616,10 @@ pub extern "C" fn stream_send_closed(connection_id: u32, stream_id: u32) {
 /// For the `outbound` parameter, pass `0` if the substream has been opened by the remote, and any
 /// value other than `0` if the substream has been opened in response to a call to
 /// [`connection_stream_open`].
+///
+/// This function can refuse the substream, for example because the remote has opened too many
+/// substreams on a WebTransport connection. It then calls [`connection_stream_reset`] for this
+/// `stream_id` before it returns.
 #[unsafe(no_mangle)]
 pub extern "C" fn connection_stream_opened(connection_id: u32, stream_id: u32, outbound: u32) {
     crate::platform::connection_stream_opened(connection_id, stream_id, outbound);

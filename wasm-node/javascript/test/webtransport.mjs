@@ -726,6 +726,51 @@ for (const worker of [false, true]) {
 }
 
 for (const worker of [false, true]) {
+    test.serial(`${worker ? 'worker' : 'local'} an inbound stream that Rust refuses is aborted alone`, async t => {
+        const sessions = mockWebTransport(t);
+        const opened = [], credited = [];
+        const wasm = fakeWasm(t, {
+            connection_multi_stream_set_handshake_info() { },
+            connection_stream_opened(id, stream) {
+                opened.push(stream);
+                // Rust refuses a stream over its inbound limit before this call returns.
+                if (stream === 1) wasm.bindings.connection_stream_reset(id, stream);
+            },
+            stream_writable_bytes(_, stream) { credited.push(stream); },
+            stream_reset() { t.fail('no stream was reset by the peer'); },
+        });
+        let connection, instance, connectionReset = false;
+        const eventCallback = event => {
+            if (event.ty === 'new-connection') {
+                connection = connect({
+                    address: event.address,
+                    onMultistreamHandshakeInfo: info => instance.connectionMultiStreamSetHandshakeInfo(1, info),
+                    onStreamOpened: (id, direction) => instance.streamOpened(1, id, direction),
+                    onMessage: (data, id) => instance.streamMessage(1, data, id),
+                    onWritableBytes: (bytes, id) => instance.streamWritableBytes(1, bytes, id),
+                    onStreamReset: (id, reason, code) => instance.streamReset(1, id, reason, code),
+                    onConnectionReset: () => { connectionReset = true; },
+                });
+            } else if (event.ty === 'connection-stream-reset') connection.reset(event.streamId);
+        };
+        t.teardown(() => connection?.reset());
+        instance = await startInstance(t, wasm, worker, eventCallback);
+        newConnection(wasm, 1, encodeWebTransportAddress(), 1000);
+        while (!sessions.length) await tick();
+        sessions[0].readyControl.resolve();
+        await tick();
+        const raws = [rawStream(), rawStream(), rawStream()];
+        for (const raw of raws) sessions[0].incoming.enqueue(raw.stream);
+        while (credited.length < 2) await tick();
+        await tick();
+        t.deepEqual(opened, [0, 1, 2]);
+        t.deepEqual(credited, [0, 2]);
+        t.deepEqual(raws.map(raw => raw.events.slice().sort()), [[], ['abort', 'cancel'], []]);
+        t.false(connectionReset);
+    });
+}
+
+for (const worker of [false, true]) {
     test.serial(`${worker ? 'worker' : 'local'} paused reads handle resume, send closure and receive reset`, async t => {
         const sessions = mockWebTransport(t);
         const received = [];
@@ -895,20 +940,6 @@ test.serial('a stream dropped without closeSend aborts its queued writes', async
     t.false(cfg.events.some(event => event[0].includes('reset')));
 });
 
-test.serial('outbound streams leave the inbound allowance available', async t => {
-    const { cfg, connection, session } = await setup(t);
-    for (let i = 0; i < 65; ++i) connection.openOutSubstream();
-    await tick();
-    t.is(session.created.length, 65);
-    for (const pending of session.created) pending.resolve(rawStream().stream);
-    await tick();
-    t.is(cfg.events.filter(event => event[0] === 'open' && event[2] === 'outbound').length, 65);
-    session.incoming.enqueue(rawStream().stream);
-    await tick();
-    t.deepEqual(cfg.events.filter(event => event[0] === 'open').at(-1), ['open', 65, 'inbound']);
-    t.false(cfg.events.some(event => event[0] === 'reset'));
-});
-
 for (const name of ['QuotaExceededError', 'NetworkError']) {
     test.serial(`outbound opens wait for credit and retry ${name} without losing a stream`, async t => {
         const { cfg, connection, session } = await setup(t);
@@ -1065,53 +1096,6 @@ test.serial('dropping a stream cancels its pending reset report', async t => {
     await tick();
     t.false(cfg.events.some(event => event[0] === 'stream-reset'));
     t.true(raw.events.includes('abort'));
-});
-
-test.serial('an inbound stream over the limit is refused alone', async t => {
-    const { cfg, session } = await setup(t);
-    const ack = deferred();
-    cfg.onStreamReset = () => ack.promise;
-    // Reset streams keep their slot until their reset has been delivered.
-    for (let i = 0; i < 64; ++i) {
-        const raw = rawStream();
-        session.incoming.enqueue(raw.stream);
-        await tick();
-        raw.controller.error(new Error('peer reset'));
-        await tick();
-    }
-    const refused = rawStream();
-    session.incoming.enqueue(refused.stream);
-    await tick();
-    t.deepEqual(refused.events.sort(), ['abort', 'cancel']);
-    t.is(cfg.events.filter(event => event[0] === 'open').length, 64);
-    t.false(cfg.events.some(event => event[0] === 'reset'));
-    ack.resolve();
-    await tick();
-    session.incoming.enqueue(rawStream().stream);
-    await tick();
-    t.is(cfg.events.filter(event => event[0] === 'open').length, 65);
-});
-
-test.serial('draining streams do not count towards the inbound limit', async t => {
-    const { cfg, connection, session } = await setup(t);
-    const writing = deferred();
-    const draining = rawStream(() => writing.promise);
-    session.incoming.enqueue(draining.stream);
-    await tick();
-    draining.controller.close();
-    await tick();
-    connection.send([new Uint8Array([1])], 0);
-    connection.closeSend(0);
-    connection.reset(0);
-    for (let i = 0; i < 64; ++i) {
-        session.incoming.enqueue(rawStream().stream);
-        await tick();
-    }
-    t.is(cfg.events.filter(event => event[0] === 'open').length, 65);
-    t.false(cfg.events.some(event => event[0] === 'reset'));
-    writing.resolve();
-    await tick();
-    t.true(draining.events.includes('fin'));
 });
 
 test.serial('graceful drops have a separate, reusable drain budget', async t => {
