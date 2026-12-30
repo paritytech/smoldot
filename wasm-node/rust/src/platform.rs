@@ -734,13 +734,13 @@ impl<'a> Drop for ReadWriteAccess<'a> {
             .get_mut(&(self.stream.connection_id, self.stream.stream_id))
             .unwrap();
 
-        // After a read makes progress, enough bytes for the next read may already be buffered.
-        // A paused host reader won't deliver another network event to wake the protocol.
+        // After a read, the protocol may have enough buffered data for its next step or
+        // need to send a reply after FIN. A paused or closed reader won't wake it again.
         if (self.read_write.read_bytes != 0
             && self
                 .read_write
                 .expected_incoming_bytes
-                .is_some_and(|expected| expected <= self.read_write.incoming_buffer.len()))
+                .is_none_or(|expected| expected <= self.read_write.incoming_buffer.len()))
             || (self.read_write.write_bytes_queued != 0
                 && self.read_write.write_bytes_queueable.is_some())
         {
@@ -1570,6 +1570,40 @@ mod webtransport_tests {
         assert_eq!(stream.writable_bytes, Some(42));
         assert!(stream.reset.is_none());
         assert!(!stream.update_read_buffer(&mut buffer, Some(100), &mut eof));
+    }
+
+    #[test]
+    fn consuming_the_last_bytes_after_fin_wakes_the_protocol_once() {
+        let _host = test_host::enter();
+        let stream_id = 0;
+        let (connection, mut stream) = open_test_stream(stream_id);
+        let id = connection.0;
+        stream_writable_bytes(id, stream_id, 32);
+        assert!(!stream_message(id, stream_id, Box::new([42; 32])));
+        assert!(!stream_message(id, stream_id, Box::new([]))); // FIN
+        assert!(stream_update_ready(&mut stream));
+
+        {
+            let mut io = PLATFORM_REF
+                .read_write_access(pin::Pin::new(&mut stream))
+                .unwrap();
+            assert!(io.expected_incoming_bytes.is_none());
+            assert_eq!(
+                io.incoming_bytes_take_array::<32>().unwrap(),
+                Some([42; 32])
+            );
+        }
+
+        // A protocol can consume the request on one poll and send its reply on the next.
+        assert!(stream_update_ready(&mut stream));
+        {
+            let io = PLATFORM_REF
+                .read_write_access(pin::Pin::new(&mut stream))
+                .unwrap();
+            assert_eq!(io.write_bytes_queueable, Some(32));
+        }
+        // An idle poll after FIN must not schedule another wake-up.
+        assert!(!stream_update_ready(&mut stream));
     }
 
     fn full_read() -> Box<[u8]> {

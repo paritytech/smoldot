@@ -796,7 +796,7 @@ function connectWebTransport(config: ConnectionConfig): Connection {
             if (streamId === undefined) {
                 connectionDropped = true;
                 if (drainRetiredStreams && drainingStreams.size !== 0) {
-                    for (const [id, stream] of streams) {
+                    for (const [id, stream] of Array.from(streams)) {
                         if (!stream.draining) disposeStream(id, stream);
                     }
                     return Promise.all(Array.from(drainingStreams)).then(() => stop());
