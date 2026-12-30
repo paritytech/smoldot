@@ -86,7 +86,7 @@ pub use codec::{AffinityFilter, CallProofRequestConfig, Role};
 use service::SendTopicAffinityError;
 pub use service::{
     ChainId, EncodedMerkleProof, NotificationsProtocolKind, PeerId, QueueNotificationError,
-    SendBitswapMessageError,
+    RequestTimeout, SendBitswapMessageError,
 };
 
 mod tasks;
@@ -583,7 +583,7 @@ impl<TPlat: PlatformRef> NetworkServiceChain<TPlat> {
         self: Arc<Self>,
         target: PeerId,
         begin_hash: [u8; 32],
-        timeout: Duration,
+        timeout: RequestTimeout,
     ) -> Result<service::EncodedGrandpaWarpSyncResponse, WarpSyncRequestError> {
         let when_started = self.platform.now();
         let (tx, rx) = oneshot::channel();
@@ -1160,7 +1160,7 @@ enum ToBackgroundChain {
     StartWarpSyncRequest {
         target: PeerId,
         begin_hash: [u8; 32],
-        timeout: Duration,
+        timeout: RequestTimeout,
         result:
             oneshot::Sender<Result<service::EncodedGrandpaWarpSyncResponse, WarpSyncRequestError>>,
     },

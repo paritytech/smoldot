@@ -18,7 +18,8 @@
 // TODO: needs docs
 
 use super::{
-    super::super::read_write::ReadWrite, Config, Event, SubstreamId, SubstreamIdInner, substream,
+    super::super::read_write::ReadWrite, Config, Event, RequestTimeout, SubstreamId,
+    SubstreamIdInner, substream,
 };
 use crate::{libp2p::connection::webrtc_framing, util};
 
@@ -200,6 +201,10 @@ where
                 user_data: None,
                 framing: webrtc_framing::WebRtcFraming::new(),
             }
+        } else if let Some(desired) = self.desired_out_substreams.pop_front() {
+            // The substreams that the API waits for come first, as the remote can reset the ping
+            // substream every time it is opened.
+            desired
         } else if self.ping_substream.is_none() {
             let out_substream_id = self.next_out_substream_id;
             self.next_out_substream_id += 1;
@@ -212,8 +217,6 @@ where
                 user_data: None,
                 framing: webrtc_framing::WebRtcFraming::new(),
             }
-        } else if let Some(desired) = self.desired_out_substreams.pop_front() {
-            desired
         } else {
             // TODO: reset the new substream
             todo!()
@@ -458,14 +461,14 @@ where
     /// After the remote has sent back a response, an [`Event::Response`] event will be generated
     /// locally. The `user_data` parameter will be passed back.
     ///
-    /// The timeout is the time between the moment the substream is opened and the moment the
-    /// response is sent back. If the emitter doesn't send the request or if the receiver doesn't
-    /// answer during this time window, the request is considered failed.
+    /// The request fails if the response goes [`RequestTimeout::idle`] without progressing or is
+    /// still incomplete after [`RequestTimeout::total`], both counted from `now`.
     pub fn add_request(
         &mut self,
         protocol_name: String,
         request: Option<Vec<u8>>,
-        timeout: TNow,
+        now: TNow,
+        timeout: RequestTimeout,
         max_response_size: usize,
         user_data: TSubUd,
     ) -> SubstreamId {
@@ -476,6 +479,7 @@ where
             id: substream_id,
             inner: Some(substream::Substream::request_out(
                 protocol_name,
+                now,
                 timeout,
                 request,
                 max_response_size,
@@ -641,7 +645,8 @@ where
     ///
     /// # Panic
     ///
-    /// Panics if the [`SubstreamId`] doesn't correspond to opened Bitswap substream.
+    /// Panics if the [`SubstreamId`] doesn't come from a multi-stream connection, or if it refers
+    /// to a substream that still exists but isn't an outbound Bitswap substream.
     ///
     pub fn close_out_bitswap_substream(&mut self, substream_id: SubstreamId) {
         let substream_id = match substream_id.0 {
@@ -649,11 +654,22 @@ where
             _ => panic!(),
         };
 
-        let inner_substream_id = self.out_in_substreams_map.get(&substream_id).unwrap();
+        // The substream might not be open yet, in which case it is closed as soon as it opens.
+        // Its opening might also have failed, and the substream been removed from the state
+        // machine, while the `CloseOutBitswap` message was in flight.
+        let substream = match self.out_in_substreams_map.get(&substream_id) {
+            Some(inner_substream_id) => self.in_substreams.get_mut(inner_substream_id).unwrap(),
+            None => match self
+                .desired_out_substreams
+                .iter_mut()
+                .find(|s| s.id == substream_id)
+            {
+                Some(substream) => substream,
+                None => return,
+            },
+        };
 
-        self.in_substreams
-            .get_mut(inner_substream_id)
-            .unwrap()
+        substream
             .inner
             .as_mut()
             .unwrap()
@@ -881,15 +897,22 @@ where
             _ => panic!(),
         };
 
-        // The substream might have been reset by the remote, and thus removed from the state
-        // machine, while the `CloseOutNotifications` message was in flight.
-        let Some(inner_substream_id) = self.out_in_substreams_map.get(&substream_id) else {
-            return;
+        // The substream might not be open yet, in which case it is closed as soon as it opens.
+        // It might also have been reset by the remote, and thus removed from the state machine,
+        // while the `CloseOutNotifications` message was in flight.
+        let substream = match self.out_in_substreams_map.get(&substream_id) {
+            Some(inner_substream_id) => self.in_substreams.get_mut(inner_substream_id).unwrap(),
+            None => match self
+                .desired_out_substreams
+                .iter_mut()
+                .find(|s| s.id == substream_id)
+            {
+                Some(substream) => substream,
+                None => return,
+            },
         };
 
-        self.in_substreams
-            .get_mut(inner_substream_id)
-            .unwrap()
+        substream
             .inner
             .as_mut()
             .unwrap()
@@ -904,7 +927,12 @@ where
     /// Panics if the [`SubstreamId`] doesn't correspond to a notifications substream, or if the
     /// notifications substream isn't in the appropriate state.
     ///
-    pub fn close_in_notifications_substream(&mut self, substream_id: SubstreamId, timeout: TNow) {
+    /// Returns `true` if an [`Event::NotificationsInClose`] will be generated for this substream.
+    pub fn close_in_notifications_substream(
+        &mut self,
+        substream_id: SubstreamId,
+        timeout: TNow,
+    ) -> bool {
         let substream_id = match substream_id.0 {
             SubstreamIdInner::MultiStream(id) => id,
             _ => panic!(),
@@ -913,7 +941,7 @@ where
         // The substream might have been reset by the remote (and thus removed from the state
         // machine) while the accept and close messages were in flight. See issue #3304.
         let Some(inner_substream_id) = self.out_in_substreams_map.get(&substream_id) else {
-            return;
+            return false;
         };
 
         self.in_substreams
@@ -922,7 +950,7 @@ where
             .inner
             .as_mut()
             .unwrap()
-            .close_in_notifications_substream(timeout);
+            .close_in_notifications_substream(timeout)
     }
 
     /// Responds to an incoming request. Must be called in response to a [`Event::RequestIn`].
@@ -938,7 +966,12 @@ where
             _ => return Err(substream::RespondInRequestError::SubstreamClosed),
         };
 
-        let inner_substream_id = self.out_in_substreams_map.get(&substream_id).unwrap();
+        // The substream might have been reset by the remote, and thus removed from the state
+        // machine, while the response was in flight.
+        let inner_substream_id = self
+            .out_in_substreams_map
+            .get(&substream_id)
+            .ok_or(substream::RespondInRequestError::SubstreamClosed)?;
 
         self.in_substreams
             .get_mut(inner_substream_id)

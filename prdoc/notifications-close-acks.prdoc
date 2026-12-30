@@ -1,0 +1,9 @@
+changes:
+  - section: fixed
+    description: |
+      Fix a panic when the API closes or refuses an inbound notifications
+      substream at the same time as the remote closes it.
+  - section: fixed
+    description: |
+      Fix memory slowly growing for every inbound notifications substream that
+      is closed by the API, or that the remote cancels before the API answers.

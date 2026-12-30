@@ -1,0 +1,7 @@
+changes:
+  - section: fixed
+    description: |
+      A WebRTC connection is now closed when its Noise handshake fails or its handshake data channel is reset, and its handshake now times out like the handshake of other connections. Before, such a connection stayed in its handshake for as long as the remote kept the WebRTC connection up.
+  - section: fixed
+    description: |
+      A data channel that a WebRTC remote opens before the handshake data channel is no longer left unprocessed after the handshake when the remote sends nothing more on it.

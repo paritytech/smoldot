@@ -53,7 +53,7 @@
 use super::{
     super::{super::read_write::ReadWrite, noise, yamux},
     Config, Event, SubstreamId, SubstreamIdInner,
-    substream::{self, RespondInRequestError},
+    substream::{self, RequestTimeout, RespondInRequestError},
 };
 
 use alloc::{boxed::Box, string::String, vec::Vec};
@@ -470,9 +470,8 @@ where
     /// After the remote has sent back a response, an [`Event::Response`] event will be generated
     /// locally. The `user_data` parameter will be passed back.
     ///
-    /// The timeout is the time between the moment the substream is opened and the moment the
-    /// response is sent back. If the emitter doesn't send the request or if the receiver doesn't
-    /// answer during this time window, the request is considered failed.
+    /// The request fails if the response goes [`RequestTimeout::idle`] without progressing or is
+    /// still incomplete after [`RequestTimeout::total`], both counted from `now`.
     ///
     /// # Panic
     ///
@@ -482,7 +481,8 @@ where
         &mut self,
         protocol_name: String,
         request: Option<Vec<u8>>,
-        timeout: TNow,
+        now: TNow,
+        timeout: RequestTimeout,
         max_response_size: usize,
         user_data: TSubUd,
     ) -> SubstreamId {
@@ -492,6 +492,7 @@ where
             .open_substream(Some((
                 substream::Substream::request_out(
                     protocol_name,
+                    now,
                     timeout,
                     request,
                     max_response_size,
@@ -885,7 +886,12 @@ where
     /// Panics if the [`SubstreamId`] doesn't correspond to a notifications substream, or if the
     /// notifications substream isn't in the appropriate state.
     ///
-    pub fn close_in_notifications_substream(&mut self, substream_id: SubstreamId, timeout: TNow) {
+    /// Returns `true` if an [`Event::NotificationsInClose`] will be generated for this substream.
+    pub fn close_in_notifications_substream(
+        &mut self,
+        substream_id: SubstreamId,
+        timeout: TNow,
+    ) -> bool {
         let substream_id = match substream_id.0 {
             SubstreamIdInner::SingleStream(id) => id,
             _ => panic!(),
@@ -894,15 +900,16 @@ where
         // The substream might have been reset by the remote (and thus removed from the yamux state
         // machine) while the accept and close messages were in flight. See issue #3304.
         if !self.inner.yamux.has_substream(substream_id) {
-            return;
+            return false;
         }
 
-        self.inner.yamux[substream_id]
+        let will_report = self.inner.yamux[substream_id]
             .as_mut()
             .unwrap()
             .0
             .close_in_notifications_substream(timeout);
         self.inner.yamux.mark_substream_write_ready(substream_id);
+        will_report
     }
 
     /// Responds to an incoming request. Must be called in response to a [`Event::RequestIn`].

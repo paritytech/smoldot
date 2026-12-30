@@ -21,8 +21,8 @@ use super::{
         read_write::ReadWrite,
     },
     BitswapOutOpenErr, ConnectionToCoordinator, ConnectionToCoordinatorInner,
-    CoordinatorToConnection, CoordinatorToConnectionInner, NotificationsOutErr, PeerId,
-    ShutdownCause, SubstreamFate, SubstreamId,
+    CoordinatorToConnection, CoordinatorToConnectionInner, HandshakeError, NotificationsOutErr,
+    PeerId, ShutdownCause, SubstreamFate, SubstreamId,
 };
 
 use alloc::{collections::VecDeque, string::ToString as _, sync::Arc};
@@ -44,6 +44,13 @@ enum MultiStreamConnectionTaskInner<TNow, TSubId> {
 
         /// Noise handshake in progress. Always `Some`, except to be temporarily extracted.
         handshake: Option<noise::HandshakeInProgress>,
+
+        /// How long the handshake may take once its substream is open. The opening itself is
+        /// bounded by the API user, as it is in the hands of the platform.
+        timeout_duration: Duration,
+
+        /// When the handshake times out. `None` until the handshake substream is first processed.
+        timeout: Option<TNow>,
 
         /// Other substreams, besides [`MultiStreamConnectionTaskInner::Handshake::opened_substream`],
         /// that have been opened. For each substream, contains a boolean indicating whether the
@@ -87,6 +94,12 @@ enum MultiStreamConnectionTaskInner<TNow, TSubId> {
         notifications_in_close_acknowledgments:
             hashbrown::HashSet<established::SubstreamId, fnv::FnvBuildHasher>,
 
+        /// Inbound notifications substreams that the coordinator has closed. The coordinator
+        /// doesn't acknowledge the [`ConnectionToCoordinatorInner::NotificationsInClose`] of
+        /// these substreams.
+        notifications_in_close_requested:
+            hashbrown::HashSet<established::SubstreamId, fnv::FnvBuildHasher>,
+
         /// After a [`ConnectionToCoordinatorInner::BitswapInClose`] is emitted, an entry is
         /// added to this set. If the coordinator sends a
         /// [`CoordinatorToConnectionInner::CloseInBitswap`] for a substream in this set, the
@@ -128,6 +141,8 @@ enum ShutdownInitiator {
     Coordinator,
     /// [`MultiStreamConnectionTask::reset`] has been called.
     Api,
+    /// The handshake has failed or timed out.
+    Remote,
 }
 
 impl<TNow, TSubId> MultiStreamConnectionTask<TNow, TSubId>
@@ -137,9 +152,11 @@ where
 {
     // Note that the parameters of this function are a bit rough and undocumented, as this is
     // a function only called from the parent module.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         randomness_seed: [u8; 32],
         when_connection_start: TNow,
+        handshake_timeout: Duration,
         handshake: noise::HandshakeInProgress,
         max_inbound_substreams: usize,
         substreams_capacity: usize,
@@ -148,8 +165,9 @@ where
     ) -> Self {
         MultiStreamConnectionTask {
             connection: MultiStreamConnectionTaskInner::Handshake {
-                // TODO: the handshake doesn't have a timeout
                 handshake: Some(handshake),
+                timeout_duration: handshake_timeout,
+                timeout: None,
                 opened_substream: None,
                 extra_open_substreams: hashbrown::HashMap::with_capacity_and_hasher(
                     0,
@@ -208,6 +226,7 @@ where
                 outbound_substreams_map,
                 handshake_finished_message_to_send,
                 notifications_in_close_acknowledgments,
+                notifications_in_close_requested,
                 bitswap_in_close_acknowledgments,
                 inbound_accept_cancel_events,
                 ..
@@ -283,7 +302,9 @@ where
                         Some(ConnectionToCoordinatorInner::NotificationIn { id, notification })
                     }
                     Some(established::Event::NotificationsInClose { id, outcome, .. }) => {
-                        notifications_in_close_acknowledgments.insert(id);
+                        if !notifications_in_close_requested.remove(&id) {
+                            notifications_in_close_acknowledgments.insert(id);
+                        }
                         Some(ConnectionToCoordinatorInner::NotificationsInClose { id, outcome })
                     }
                     Some(established::Event::NotificationsOutResult { id, result }) => {
@@ -492,7 +513,8 @@ where
                 let inner_substream_id = established.add_request(
                     protocol_name,
                     request_data,
-                    now.clone() + timeout,
+                    now.clone(),
+                    timeout,
                     max_response_size,
                     Some(substream_id),
                 );
@@ -682,12 +704,15 @@ where
                 MultiStreamConnectionTaskInner::Established {
                     established,
                     notifications_in_close_acknowledgments,
+                    notifications_in_close_requested,
                     ..
                 },
             ) => {
-                if !notifications_in_close_acknowledgments.remove(&substream_id) {
-                    established
-                        .close_in_notifications_substream(substream_id, now.clone() + timeout);
+                if !notifications_in_close_acknowledgments.remove(&substream_id)
+                    && established
+                        .close_in_notifications_substream(substream_id, now.clone() + timeout)
+                {
+                    notifications_in_close_requested.insert(substream_id);
                 }
             }
             (
@@ -742,7 +767,7 @@ where
             | (
                 CoordinatorToConnectionInner::StartShutdown,
                 MultiStreamConnectionTaskInner::ShutdownWaitingAck {
-                    initiator: ShutdownInitiator::Api,
+                    initiator: ShutdownInitiator::Api | ShutdownInitiator::Remote,
                     ..
                 },
             ) => {
@@ -775,6 +800,26 @@ where
                 | MultiStreamConnectionTaskInner::ShutdownAcked { .. },
             ) => unreachable!(),
             (CoordinatorToConnectionInner::ShutdownFinishedAck, _) => unreachable!(),
+        }
+    }
+
+    /// Returns the number of substreams whose closing must still be acknowledged by the
+    /// coordinator, and the number of inbound notifications substreams that the coordinator has
+    /// closed and that haven't finished closing.
+    #[cfg(test)]
+    pub fn tracked_closes(&self) -> (usize, usize) {
+        match &self.connection {
+            MultiStreamConnectionTaskInner::Established {
+                notifications_in_close_acknowledgments,
+                notifications_in_close_requested,
+                bitswap_in_close_acknowledgments,
+                ..
+            } => (
+                notifications_in_close_acknowledgments.len()
+                    + bitswap_in_close_acknowledgments.len(),
+                notifications_in_close_requested.len(),
+            ),
+            _ => (0, 0),
         }
     }
 
@@ -942,7 +987,11 @@ where
                 opened_substream: Some((opened_substream, _)),
                 ..
             } if opened_substream == substream_id => {
-                // TODO: the handshake has failed, kill the connection?
+                self.connection = MultiStreamConnectionTaskInner::ShutdownWaitingAck {
+                    initiator: ShutdownInitiator::Remote,
+                    start_shutdown_message_to_send: Some(Some(ShutdownCause::RemoteReset)),
+                    shutdown_finish_message_sent: false,
+                };
             }
             MultiStreamConnectionTaskInner::Handshake {
                 extra_open_substreams,
@@ -986,27 +1035,61 @@ where
                 && read_write.write_bytes_queueable.is_some()
         );
 
+        // As in single-stream connections, the timeout is checked before reading incoming data.
+        if let MultiStreamConnectionTaskInner::Handshake {
+            opened_substream,
+            timeout_duration,
+            timeout,
+            ..
+        } = &mut self.connection
+        {
+            if timeout.is_none()
+                && opened_substream
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == substream_id)
+            {
+                *timeout = Some(read_write.now.clone() + *timeout_duration);
+            }
+            if let Some(timeout) = timeout.clone() {
+                if timeout < read_write.now {
+                    self.connection = MultiStreamConnectionTaskInner::ShutdownWaitingAck {
+                        initiator: ShutdownInitiator::Remote,
+                        start_shutdown_message_to_send: Some(Some(ShutdownCause::HandshakeTimeout)),
+                        shutdown_finish_message_sent: false,
+                    };
+                    return SubstreamFate::Reset;
+                }
+                read_write.wake_up_after(&timeout);
+            } else {
+                // The handshake substream isn't open yet. Other substreams aren't processed
+                // until the handshake has finished, and nothing else would process the data that
+                // they have already received once it has.
+                read_write.wake_up_after(&(read_write.now.clone() + *timeout_duration));
+            }
+        }
+
         match &mut self.connection {
             MultiStreamConnectionTaskInner::Handshake {
                 handshake,
                 opened_substream: Some((opened_handshake_substream, handshake_webrtc_framing)),
                 established,
                 extra_open_substreams,
+                ..
             } if opened_handshake_substream == substream_id => {
-                // TODO: check the handshake timeout
-
                 // Progress the Noise handshake.
                 let handshake_outcome = {
                     // The Noise data is not directly the data of the substream. Instead,
                     // everything is wrapped within a Protobuf frame.
-                    let mut with_framing = match handshake_webrtc_framing.read_write(read_write) {
-                        Ok(f) => f,
-                        Err(_err) => {
-                            // TODO: not great for diagnostic to just ignore the error; also, the connection should just reset entirely
-                            return SubstreamFate::Reset;
-                        }
-                    };
-                    handshake.take().unwrap().read_write(&mut with_framing)
+                    match handshake_webrtc_framing.read_write(read_write) {
+                        Ok(mut with_framing) => handshake
+                            .take()
+                            .unwrap()
+                            .read_write(&mut with_framing)
+                            .map_err(|err| {
+                                ShutdownCause::HandshakeError(HandshakeError::NoiseHandshake(err))
+                            }),
+                        Err(_) => Err(ShutdownCause::RemoteReset),
+                    }
                 };
 
                 match handshake_outcome {
@@ -1014,7 +1097,14 @@ where
                         *handshake = Some(handshake_update);
                         SubstreamFate::Continue
                     }
-                    Err(_err) => return SubstreamFate::Reset, // TODO: /!\
+                    Err(cause) => {
+                        self.connection = MultiStreamConnectionTaskInner::ShutdownWaitingAck {
+                            initiator: ShutdownInitiator::Remote,
+                            start_shutdown_message_to_send: Some(Some(cause)),
+                            shutdown_finish_message_sent: false,
+                        };
+                        SubstreamFate::Reset
+                    }
                     Ok(noise::NoiseHandshake::Success {
                         cipher: _,
                         remote_peer_id,
@@ -1035,6 +1125,8 @@ where
                                 Default::default(),
                             ),
                             notifications_in_close_acknowledgments:
+                                hashbrown::HashSet::with_capacity_and_hasher(2, Default::default()),
+                            notifications_in_close_requested:
                                 hashbrown::HashSet::with_capacity_and_hasher(2, Default::default()),
                             bitswap_in_close_acknowledgments:
                                 hashbrown::HashSet::with_capacity_and_hasher(2, Default::default()),

@@ -1418,11 +1418,14 @@ pub(super) async fn start_substrate_compatible_chain<TPlat: PlatformRef>(
                 let grandpa_request = task.network_service.clone().grandpa_warp_sync_request(
                     peer_id,
                     sync_start_block_hash,
-                    // The timeout needs to be long enough to potentially download the maximum
+                    // The total needs to be long enough to potentially download the maximum
                     // response size of 16 MiB. Assuming a 128 kiB/sec connection, that's
                     // 128 seconds. Unfortunately, 128 seconds is way too large, and for
                     // pragmatic reasons we use a lower value.
-                    Duration::from_secs(24),
+                    network_service::RequestTimeout {
+                        idle: Duration::from_secs(24),
+                        total: Duration::from_secs(96),
+                    },
                 );
 
                 let (grandpa_request, abort) = future::abortable(grandpa_request);

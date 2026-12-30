@@ -18,16 +18,16 @@
 #![cfg(test)]
 
 use super::{
-    Config, ConnectionId, Event, InboundTy, MultiStreamConnectionTask, MultiStreamHandshakeKind,
-    Network, NotificationsOutErr, SingleStreamConnectionTask, SingleStreamHandshakeKind,
-    SubstreamFate, SubstreamId,
+    Config, ConnectionId, Event, HandshakeError, InboundTy, MultiStreamConnectionTask,
+    MultiStreamHandshakeKind, Network, NotificationsOutErr, RequestTimeout, ShutdownCause,
+    SingleStreamConnectionTask, SingleStreamHandshakeKind, SubstreamFate, SubstreamId,
 };
 use crate::libp2p::{
     connection::{established, noise::NoiseKey},
     read_write::{IncomingBytesTakeLeb128Error, ReadWrite},
 };
 use alloc::{collections::BTreeMap, vec::Vec};
-use core::{cmp, mem, time::Duration};
+use core::{cmp, iter, mem, time::Duration};
 
 /// Maximum size of the byte pipe between the two connection tasks.
 const BUF: usize = 65536;
@@ -1637,4 +1637,763 @@ fn multi_stream_reset_stream_frame_while_inbound_awaits_api() {
         ),
         "unexpected events after the late accept: {events:?}"
     );
+}
+
+#[test]
+fn multi_stream_request_not_starved_by_ping_resets() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    harness.pump(true, true);
+    for id in 1..harness.next_channel_id {
+        harness.kill_channel(id);
+    }
+
+    let request = harness.alice.network.start_request(
+        harness.alice.conn_id,
+        "/test-req/1".into(),
+        Some(b"req".to_vec()),
+        RequestTimeout::fixed(Duration::from_secs(1)),
+        64,
+    );
+    harness.deliver_coord_to_conn(Side::Alice);
+
+    // The remote completes every opening, and resets the substream at once.
+    let mut events = Vec::new();
+    for _ in 0..5 {
+        assert!(
+            harness
+                .alice
+                .task
+                .as_ref()
+                .unwrap()
+                .desired_outbound_substreams()
+                >= 1
+        );
+        let id = harness.alloc_channel();
+        harness.alice.task.as_mut().unwrap().add_substream(id, true);
+        harness.channel_read_write(Side::Alice, id);
+        harness.channels.remove(&id);
+        harness.alice.task.as_mut().unwrap().reset_substream(&id);
+        harness.drain_conn_to_coord(Side::Alice);
+        while let Some(event) = harness.alice.network.next_event() {
+            events.push(event);
+        }
+    }
+
+    assert!(
+        events.iter().any(
+            |event| matches!(event, Event::Response { substream_id, .. } if *substream_id == request)
+        ),
+        "{events:?}"
+    );
+}
+
+/// The remote resets a request substream after sending its request, and the response crosses
+/// the reset. The response must be ignored, as it is on a single-stream connection.
+#[test]
+fn multi_stream_respond_in_request_crossing_remote_reset() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    let request_channel = harness.next_channel_id;
+    harness.bob.network.start_request(
+        harness.bob.conn_id,
+        "/test-req/1.0.0".to_string(),
+        Some(b"request".to_vec()),
+        RequestTimeout::fixed(Duration::from_secs(10)),
+        1024,
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let alice_inbound = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::InboundNegotiated {
+                substream_id,
+                protocol_name,
+                ..
+            } if *side == Side::Alice && protocol_name == "/test-req/1.0.0" => Some(*substream_id),
+            _ => None,
+        })
+        .expect("Alice should report InboundNegotiated");
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Request {
+            request_max_size: Some(1024),
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let request = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::RequestIn { substream_id, .. } if *side == Side::Alice => Some(*substream_id),
+            _ => None,
+        })
+        .expect("Alice should report RequestIn");
+
+    harness.kill_channel(request_channel);
+    harness
+        .alice
+        .network
+        .respond_in_request(request, Ok(b"response".to_vec()));
+    let events = harness.pump(true, true);
+    assert!(
+        !events
+            .iter()
+            .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
+    );
+}
+
+#[test]
+fn multi_stream_close_out_bitswap_before_open() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob closes a Bitswap substream that the platform hasn't opened yet.
+    let substream_id = harness.bob.network.open_out_bitswap(harness.bob.conn_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+    harness.bob.network.close_out_bitswap(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(_, ev)| matches!(
+            ev,
+            Event::BitswapOutOpenResult { .. }
+                | Event::InboundNegotiated { .. }
+                | Event::StartShutdown { .. }
+                | Event::Shutdown { .. }
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_close_out_notifications_before_open() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob closes a notifications substream that the platform hasn't opened yet. It must not be
+    // negotiated once it opens, as nothing would ever close it.
+    let substream_id = harness.bob.network.open_out_notifications(
+        harness.bob.conn_id,
+        "/test-notif/1.0.0".to_string(),
+        Duration::from_secs(10),
+        b"hello".to_vec(),
+        1024,
+    );
+    harness.deliver_coord_to_conn(Side::Bob);
+    harness.bob.network.close_out_notifications(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(_, ev)| matches!(
+            ev,
+            Event::NotificationsOutResult { .. }
+                | Event::InboundNegotiated { .. }
+                | Event::StartShutdown { .. }
+                | Event::Shutdown { .. }
+        )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_close_out_notifications_crossing_open_failure() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob opens a notifications substream, which Alice never accepts.
+    let channel = harness.next_channel_id;
+    let substream_id = harness.bob.network.open_out_notifications(
+        harness.bob.conn_id,
+        "/test-notif/1.0.0".to_string(),
+        Duration::from_secs(10),
+        b"hello".to_vec(),
+        1024,
+    );
+    harness.pump(true, true);
+    assert_eq!(harness.next_channel_id, channel + 1);
+
+    // The opening times out, and Bob closes the substream before having been told about it.
+    harness.now += Duration::from_secs(11);
+    harness.channel_read_write(Side::Bob, channel);
+    harness.bob.network.close_out_notifications(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(
+                ev,
+                Event::NotificationsOutResult { .. }
+                    | Event::StartShutdown { .. }
+                    | Event::Shutdown { .. }
+            )),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_close_out_bitswap_crossing_open_failure() {
+    let mut harness = MultiHarness::new();
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+
+    // Bob opens a Bitswap substream, which Alice rejects.
+    let channel = harness.next_channel_id;
+    let substream_id = harness.bob.network.open_out_bitswap(harness.bob.conn_id);
+    let events = harness.pump(true, true);
+    let alice_inbound = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::InboundNegotiated { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report InboundNegotiated");
+    harness.alice.network.reject_inbound(alice_inbound);
+    harness.deliver_coord_to_conn(Side::Alice);
+    harness.channel_read_write(Side::Alice, channel);
+
+    // The opening fails, and Bob closes the substream before having been told about it.
+    harness.channel_read_write(Side::Bob, channel);
+    harness.bob.network.close_out_bitswap(substream_id);
+    harness.deliver_coord_to_conn(Side::Bob);
+
+    let events = harness.pump(true, true);
+    assert!(
+        !events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. })),
+        "{events:?}"
+    );
+}
+
+/// Same crossing as [`multi_stream_close_in_notifications_crossing_remote_reset`], but the remote
+/// gracefully closes (`FIN`) the substream instead of resetting it. The substream then still
+/// exists, refused, when the close that follows the dismissed accept reaches it: like
+/// `light-base`'s connection task, the platform doesn't touch the substream again while the
+/// cancellation is being sent, but delivers the coordinator's messages.
+#[test]
+fn multi_stream_close_in_notifications_crossing_remote_fin() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let s = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+
+    // Both messages stay queued in Alice's coordinator while the remote's `FIN` arrives.
+    harness
+        .alice
+        .network
+        .accept_in_notifications(s, b"hi".to_vec(), 1024);
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(s, Duration::from_secs(5));
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    harness.channel_read_write(Side::Alice, notif_channel);
+    harness.drain_conn_to_coord(Side::Alice);
+    let events_fin = iter::from_fn(|| harness.alice.network.next_event())
+        .map(|ev| (Side::Alice, ev))
+        .collect::<Vec<_>>();
+    assert!(events_fin.iter().any(|(_, ev)| matches!(
+        ev,
+        Event::NotificationsInClose { substream_id, .. } if *substream_id == s
+    )));
+
+    let events_final = harness.pump(true, true);
+    assert!(
+        !events_fin
+            .iter()
+            .chain(&events_final)
+            .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
+    );
+}
+
+/// Same crossing as [`multi_stream_reject_in_notifications_double_send_after_remote_reset`], but
+/// the remote gracefully closes (`FIN`) the substream instead of resetting it. The rejection that
+/// confirms the cancellation then reaches a substream that still exists, already refused.
+#[test]
+fn multi_stream_reject_in_notifications_double_send_after_remote_fin() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    let s = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+
+    // The remote's `FIN` is read and the cancellation is pulled, but not yet sent, when Alice
+    // rejects the substream.
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    harness.channel_read_write(Side::Alice, notif_channel);
+    let mut pulled = Vec::new();
+    loop {
+        let (task, message) = harness
+            .alice
+            .task
+            .take()
+            .unwrap()
+            .pull_message_to_coordinator();
+        harness.alice.task = task;
+        match message {
+            Some(m) => pulled.push(m),
+            None => break,
+        }
+    }
+    harness.alice.network.reject_in_notifications(s);
+    harness.deliver_coord_to_conn(Side::Alice);
+
+    // The cancellation reaches the coordinator, which confirms it with a second rejection.
+    for message in pulled {
+        harness
+            .alice
+            .network
+            .inject_connection_message(harness.alice.conn_id, message);
+    }
+    let mut events_final = iter::from_fn(|| harness.alice.network.next_event())
+        .map(|ev| (Side::Alice, ev))
+        .collect::<Vec<_>>();
+    harness.deliver_coord_to_conn(Side::Alice);
+    events_final.extend(harness.pump(true, true));
+    assert!(
+        !events_final
+            .iter()
+            .any(|(_, ev)| matches!(ev, Event::StartShutdown { .. } | Event::Shutdown { .. }))
+    );
+}
+
+#[test]
+fn multi_stream_in_notifications_cancelled_before_answer_is_acknowledged() {
+    let mut harness = MultiHarness::new();
+    let (notif_channel, _, alice_inbound) = open_negotiated_notifications(&mut harness);
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    accept_ping_inbounds(&mut harness, &events);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInOpen { .. })),
+        "{events:?}"
+    );
+
+    // The remote closes the substream before the API has answered.
+    harness
+        .channels
+        .get_mut(&notif_channel)
+        .unwrap()
+        .b2a
+        .extend_from_slice(&[0x02, 0x08, 0x00]);
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Alice
+            && matches!(ev, Event::NotificationsInOpenCancel { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn multi_stream_in_notifications_closed_by_api_then_remote_is_forgotten() {
+    let mut harness = MultiHarness::new();
+    let (_, bob_sub, alice_sub) = open_accepted_notifications(&mut harness);
+
+    // The API closes the substream, and the remote answers by closing it as well.
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(alice_sub, Duration::from_secs(5));
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 1)
+    );
+    harness.bob.network.close_out_notifications(bob_sub);
+    let events = harness.pump(true, true);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInClose { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
+    );
+}
+
+#[test]
+fn in_notifications_closed_by_api_then_remote_is_forgotten() {
+    let mut harness = Harness::new();
+    harness.pump(true, true);
+
+    let bob_sub = harness.bob.network.open_out_notifications(
+        harness.bob.conn_id,
+        "/test-notif/1.0.0".to_string(),
+        Duration::from_secs(10),
+        b"hello".to_vec(),
+        1024,
+    );
+    let events = harness.pump(true, true);
+    let alice_inbound = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::InboundNegotiated { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report InboundNegotiated");
+    harness.alice.network.accept_inbound(
+        alice_inbound,
+        InboundTy::Notifications {
+            max_handshake_size: 1024,
+        },
+    );
+    let events = harness.pump(true, true);
+    let alice_sub = events
+        .iter()
+        .find_map(|(side, ev)| match ev {
+            Event::NotificationsInOpen { substream_id, .. } if *side == Side::Alice => {
+                Some(*substream_id)
+            }
+            _ => None,
+        })
+        .expect("Alice should report NotificationsInOpen");
+    harness
+        .alice
+        .network
+        .accept_in_notifications(alice_sub, b"hi".to_vec(), 1024);
+    harness.pump(true, true);
+
+    // The API closes the substream, and the remote answers by closing it as well.
+    harness
+        .alice
+        .network
+        .start_close_in_notifications(alice_sub, Duration::from_secs(5));
+    let events = harness.pump(true, true);
+    assert!(
+        events.iter().any(|(side, ev)| *side == Side::Bob
+            && matches!(ev, Event::NotificationsOutCloseDemanded { .. })),
+        "{events:?}"
+    );
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 1)
+    );
+    harness.bob.network.close_out_notifications(bob_sub);
+    let events = harness.pump(true, true);
+    assert!(
+        events
+            .iter()
+            .any(|(side, ev)| *side == Side::Alice
+                && matches!(ev, Event::NotificationsInClose { .. })),
+        "{events:?}"
+    );
+
+    assert_eq!(
+        harness.alice.task.as_ref().unwrap().tracked_closes(),
+        (0, 0)
+    );
+}
+
+fn webrtc_read_write(incoming_buffer: Vec<u8>) -> ReadWrite<Duration> {
+    ReadWrite {
+        now: Duration::ZERO,
+        incoming_buffer,
+        expected_incoming_bytes: Some(0),
+        read_bytes: 0,
+        write_buffers: Vec::new(),
+        write_bytes_queued: 0,
+        write_bytes_queueable: Some(BUF),
+        wake_up_after: None,
+    }
+}
+
+/// Returns a WebRTC dialer whose Noise substream 0 opened at `opened_at`, and which has an inbound
+/// substream 1. The dialer is the Noise responder, and waits for the first message of the remote.
+fn webrtc_dialer_in_handshake(opened_at: Duration) -> MultiNode {
+    let fingerprint = [&[0x12u8, 0x20][..], &[0xaa; 32][..]].concat();
+    let mut node = make_multi_node(
+        true,
+        &NoiseKey::new(&[1; 32], &[2; 32]),
+        [7; 32],
+        fingerprint.clone(),
+        fingerprint,
+    );
+    let task = node.task.as_mut().unwrap();
+
+    // The remote opens substream 1 before the Noise substream is open, when the handshake timeout
+    // hasn't started yet.
+    task.add_substream(1, false);
+    let mut rw = webrtc_read_write(Vec::new());
+    rw.now = opened_at;
+    assert!(matches!(
+        task.substream_read_write(&1, &mut rw),
+        SubstreamFate::Continue
+    ));
+
+    task.add_substream(0, true);
+    let mut rw = webrtc_read_write(Vec::new());
+    rw.now = opened_at;
+    assert!(matches!(
+        task.substream_read_write(&0, &mut rw),
+        SubstreamFate::Continue
+    ));
+    node
+}
+
+/// Passes messages between the task and the coordinator until the task is gone, and returns the
+/// events of the coordinator.
+fn finish_multi_stream_shutdown(mut node: MultiNode) -> Vec<Event<()>> {
+    let mut events = Vec::new();
+    for _ in 0..100 {
+        let mut task = node.task.take().unwrap();
+        while let Some((_, message)) = node.network.pull_message_to_connection() {
+            task.inject_coordinator_message(&Duration::ZERO, message);
+        }
+        let (task_update, message) = task.pull_message_to_coordinator();
+        if let Some(message) = message {
+            node.network
+                .inject_connection_message(node.conn_id, message);
+        }
+        while let Some(event) = node.network.next_event() {
+            events.push(event);
+        }
+        node.task = task_update;
+        if node.task.is_none() {
+            return events;
+        }
+    }
+    panic!("the connection doesn't shut down: {events:?}")
+}
+
+/// A WebRTC frame carrying a Noise message of a single byte, which is not a valid first message.
+const INVALID_NOISE_FRAME: [u8; 6] = [0x05, 0x12, 0x03, 0x00, 0x01, 0x00];
+
+#[test]
+fn multi_stream_failed_noise_handshake_shuts_down() {
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
+    let mut rw = webrtc_read_write(INVALID_NOISE_FRAME.to_vec());
+    assert!(matches!(
+        node.task
+            .as_mut()
+            .unwrap()
+            .substream_read_write(&0, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::HandshakeError(HandshakeError::NoiseHandshake(_)),
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_failed_handshake_crossing_local_shutdown() {
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
+
+    // The coordinator starts shutting the connection down while the remote sends garbage.
+    node.network.start_shutdown(node.conn_id);
+    let mut rw = webrtc_read_write(INVALID_NOISE_FRAME.to_vec());
+    assert!(matches!(
+        node.task
+            .as_mut()
+            .unwrap()
+            .substream_read_write(&0, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(&events[..], [Event::Shutdown { .. }]),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_handshake_substream_reset_shuts_down() {
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
+    node.task.as_mut().unwrap().reset_substream(&0);
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::RemoteReset,
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_handshake_substream_reset_frame_shuts_down() {
+    let mut node = webrtc_dialer_in_handshake(Duration::ZERO);
+    let mut rw = webrtc_read_write(vec![0x02, 0x08, 0x02]);
+    assert!(matches!(
+        node.task
+            .as_mut()
+            .unwrap()
+            .substream_read_write(&0, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::RemoteReset,
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_handshake_times_out() {
+    // The timeout starts once the Noise substream is open, however long opening it took.
+    let mut node = webrtc_dialer_in_handshake(Duration::from_secs(60));
+    let task = node.task.as_mut().unwrap();
+
+    // The remote never sends the first Noise message: every substream asks to be woken up at the
+    // deadline.
+    for substream in [0, 1] {
+        let mut rw = webrtc_read_write(Vec::new());
+        rw.now = Duration::from_secs(70);
+        assert!(matches!(
+            task.substream_read_write(&substream, &mut rw),
+            SubstreamFate::Continue
+        ));
+        assert_eq!(rw.wake_up_after, Some(Duration::from_secs(70)));
+    }
+
+    let mut rw = webrtc_read_write(Vec::new());
+    rw.now = Duration::from_secs(70) + Duration::from_millis(1);
+    assert!(matches!(
+        task.substream_read_write(&1, &mut rw),
+        SubstreamFate::Reset
+    ));
+
+    let events = finish_multi_stream_shutdown(node);
+    assert!(
+        matches!(
+            &events[..],
+            [
+                Event::StartShutdown {
+                    reason: ShutdownCause::HandshakeTimeout,
+                    ..
+                },
+                Event::Shutdown { .. }
+            ]
+        ),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn multi_stream_substream_opened_before_noise_substream_is_woken_up() {
+    let fingerprint = [&[0x12u8, 0x20][..], &[0xaa; 32][..]].concat();
+    let mut node = make_multi_node(
+        true,
+        &NoiseKey::new(&[1; 32], &[2; 32]),
+        [7; 32],
+        fingerprint.clone(),
+        fingerprint,
+    );
+
+    // Substreams aren't processed during the handshake. Nothing would process the data that one
+    // opened before the Noise substream has received once the handshake has finished, unless it
+    // is woken up.
+    let task = node.task.as_mut().unwrap();
+    task.add_substream(1, false);
+    let mut rw = webrtc_read_write(b"\x16\x12\x14\x13/multistream/1.0.0\n".to_vec());
+    assert!(matches!(
+        task.substream_read_write(&1, &mut rw),
+        SubstreamFate::Continue
+    ));
+    assert_eq!(rw.read_bytes, 0);
+    assert_eq!(rw.wake_up_after, Some(Duration::from_secs(10)));
 }
