@@ -50,6 +50,15 @@ use smoldot::{
     trie::{minimize_proof, proof_decode},
 };
 
+/// Buffer size and maximum number of pinned finalized blocks of the runtime service
+/// subscription of a `chainHead_v1_follow` with runtime. A full buffer stops the subscription.
+///
+/// While catching up with all-forks sync, which happens when smoldot starts up to 32 blocks
+/// behind the network, the runtime service can report all the missing blocks at once. Each of
+/// them is already finalized and takes two messages (new block, then finalized), plus a few
+/// newer non-finalized blocks take one message each. 128 leaves room for that.
+const CHAIN_HEAD_FOLLOW_RUNTIME_SUBSCRIPTION_LIMIT: usize = 128;
+
 /// Configuration for a JSON-RPC service.
 pub(super) struct Config<TPlat: PlatformRef> {
     /// Access to the platform's capabilities.
@@ -2744,9 +2753,11 @@ pub(super) async fn run<TPlat: PlatformRef>(
                                     subscription_id,
                                     subscription: runtime_service
                                         .subscribe_all(
-                                            32,
-                                            NonZero::<usize>::new(32)
-                                                .unwrap_or_else(|| unreachable!()),
+                                            CHAIN_HEAD_FOLLOW_RUNTIME_SUBSCRIPTION_LIMIT,
+                                            NonZero::<usize>::new(
+                                                CHAIN_HEAD_FOLLOW_RUNTIME_SUBSCRIPTION_LIMIT,
+                                            )
+                                            .unwrap_or_else(|| unreachable!()),
                                         )
                                         .await,
                                 }
