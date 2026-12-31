@@ -4313,11 +4313,32 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                     task.num_recent_connection_opening.saturating_sub(1);
             }
             WakeUpReason::CanStartConnect(expected_peer_id) => {
+                // An address the platform can't connect to right now is skipped but kept. An
+                // address it doesn't support at all is picked, and removed below.
+                let platform = &task.platform;
                 let Some(multiaddr) = task
                     .peering_strategy
-                    .pick_address_and_add_connection(&expected_peer_id)
+                    .pick_address_and_add_connection_filtered(&expected_peer_id, |multiaddr| {
+                        let Ok(multiaddr) = multiaddr::Multiaddr::from_bytes(multiaddr.to_vec())
+                        else {
+                            return true;
+                        };
+                        let connection_type = match address_parse::multiaddr_to_address(&multiaddr)
+                        {
+                            Ok(address_parse::AddressOrMultiStreamAddress::Address(address)) => {
+                                platform::ConnectionType::from(&address)
+                            }
+                            Ok(address_parse::AddressOrMultiStreamAddress::MultiStreamAddress(
+                                address,
+                            )) => platform::ConnectionType::from(&address),
+                            Err(_) => return true,
+                        };
+                        !platform.supports_connection_type(connection_type)
+                            || platform.can_connect_now(connection_type)
+                    })
                 else {
-                    // There is no address for that peer in the address book.
+                    // There is no address for that peer in the address book, or none that can be
+                    // connected to right now.
                     task.network.gossip_remove_desired_all(
                         &expected_peer_id,
                         service::GossipKind::ConsensusTransactions,
@@ -4326,7 +4347,36 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                         &expected_peer_id,
                         service::GossipKind::Statement,
                     );
-                    let ban_duration = Duration::from_secs(10);
+                    // The steering keeps a slot on a desired peer until it is banned, so a peer
+                    // that can't be dialed is banned there as a failed dial is.
+                    if task
+                        .network
+                        .num_potential_and_established_connections(&expected_peer_id)
+                        == 0
+                    {
+                        for chain_id in task.network.chains().collect::<Vec<_>>() {
+                            if let Some(peering) = &mut task.network[chain_id].statement_peering
+                                && peering.steering.is_desired(&expected_peer_id)
+                            {
+                                peering.steering.ban(
+                                    expected_peer_id.clone(),
+                                    task.platform.now() + PEER_STEERING_RETRY_DELAY,
+                                );
+                            }
+                        }
+                    }
+                    // A peer with addresses the platform can't connect to right now is retried
+                    // soon, since the platform may be able to again within moments.
+                    let (reason, ban_duration) = if task
+                        .peering_strategy
+                        .peer_addresses(&expected_peer_id)
+                        .next()
+                        .is_none()
+                    {
+                        ("no-address", Duration::from_secs(10))
+                    } else {
+                        ("no-address-connectable-now", Duration::from_secs(1))
+                    };
                     for (&chain_id, what_happened) in task.peering_strategy.unassign_slots_and_ban(
                         &expected_peer_id,
                         task.platform.now() + ban_duration,
@@ -4343,7 +4393,7 @@ async fn background_task<TPlat: PlatformRef>(mut task: BackgroundTask<TPlat>) {
                                 chain = &task.network[chain_id].log_name,
                                 peer_id = expected_peer_id,
                                 ?ban_duration,
-                                reason = "no-address"
+                                reason
                             );
                         }
                     }

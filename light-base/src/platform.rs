@@ -182,6 +182,19 @@ pub trait PlatformRef: UnwindSafe + Clone + Send + Sync + 'static {
     /// >           disabling certain connection types after start-up is not supported.
     fn supports_connection_type(&self, connection_type: ConnectionType) -> bool;
 
+    /// Returns `false` if a connection of the given type, which
+    /// [`PlatformRef::supports_connection_type`] accepts, can't be opened right now.
+    ///
+    /// Unlike [`PlatformRef::supports_connection_type`], the value can change over time, for
+    /// example while the environment that opens WebRTC connections comes and goes. Addresses of
+    /// such a type are kept, and are not dialed while this function returns `false`.
+    ///
+    /// The default implementation always returns `true`.
+    fn can_connect_now(&self, connection_type: ConnectionType) -> bool {
+        let _ = connection_type;
+        true
+    }
+
     /// Starts a connection attempt to the given address.
     ///
     /// This function is only ever called with an `address` of a type for which

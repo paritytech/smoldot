@@ -101,6 +101,10 @@ impl<T: PlatformRef> PlatformRef for WithPrefix<T> {
         self.inner.supports_connection_type(connection_type)
     }
 
+    fn can_connect_now(&self, connection_type: ConnectionType) -> bool {
+        self.inner.can_connect_now(connection_type)
+    }
+
     fn connect_stream(&self, address: Address) -> Self::StreamConnectFuture {
         self.inner.connect_stream(address)
     }

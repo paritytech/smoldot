@@ -694,6 +694,16 @@ where
     /// Picks an address from the list with zero connections, and sets the number of connections
     /// to one. Returns `None` if no such address is available.
     pub fn pick_address_and_add_connection(&mut self, peer_id: &PeerId) -> Option<&[u8]> {
+        self.pick_address_and_add_connection_filtered(peer_id, |_| true)
+    }
+
+    /// Same as [`BasicPeeringStrategy::pick_address_and_add_connection`], except that only
+    /// addresses for which `filter` returns `true` can be picked. The other addresses are kept.
+    pub fn pick_address_and_add_connection_filtered(
+        &mut self,
+        peer_id: &PeerId,
+        mut filter_fn: impl FnMut(&[u8]) -> bool,
+    ) -> Option<&[u8]> {
         let Some(&peer_id_index) = self.peer_ids_indices.get(peer_id) else {
             // If the `PeerId` is unknown, it means it doesn't have any address.
             return None;
@@ -703,7 +713,7 @@ where
         if let Some(((_, address), num_connections)) = self
             .addresses
             .range_mut((peer_id_index, Vec::new())..(peer_id_index + 1, Vec::new()))
-            .filter(|(_, num_connections)| **num_connections == 0)
+            .filter(|((_, address), num_connections)| **num_connections == 0 && filter_fn(address))
             .choose(&mut self.randomness)
         {
             *num_connections = 1;
@@ -1189,6 +1199,52 @@ mod tests {
             bps.pick_assignable_peer(&0, &Duration::ZERO),
             AssignablePeer::AllPeersBanned { .. }
         ));
+    }
+
+    #[test]
+    fn pick_address_filtered_skips_and_keeps_filtered_out_addresses() {
+        let mut bps = BasicPeeringStrategy::<u32, Duration>::new(Config {
+            randomness_seed: [0; 32],
+            peers_capacity: 0,
+            chains_capacity: 0,
+        });
+
+        let peer_id = PeerId::from_public_key(&PublicKey::Ed25519([0; 32]));
+        assert!(matches!(
+            bps.insert_chain_peer(0, peer_id.clone(), usize::MAX),
+            InsertChainPeerResult::Inserted { peer_removed: None }
+        ));
+        for address in [b"websocket".to_vec(), b"webrtc".to_vec()] {
+            assert!(matches!(
+                bps.insert_address(&peer_id, address, usize::MAX),
+                InsertAddressResult::Inserted {
+                    address_removed: None
+                }
+            ));
+        }
+
+        // A filter excluding every address picks nothing, and removes nothing.
+        assert!(
+            bps.pick_address_and_add_connection_filtered(&peer_id, |_| false)
+                .is_none()
+        );
+        assert_eq!(bps.peer_addresses(&peer_id).count(), 2);
+
+        // Only the address the filter accepts is picked, regardless of randomness.
+        assert_eq!(
+            bps.pick_address_and_add_connection_filtered(&peer_id, |a| a != b"webrtc"),
+            Some(&b"websocket"[..])
+        );
+        // It now has a connection, and the other one is still filtered out.
+        assert!(
+            bps.pick_address_and_add_connection_filtered(&peer_id, |a| a != b"webrtc")
+                .is_none()
+        );
+        // Once the filter accepts it, the kept address is picked.
+        assert_eq!(
+            bps.pick_address_and_add_connection(&peer_id),
+            Some(&b"webrtc"[..])
+        );
     }
 
     #[test]
