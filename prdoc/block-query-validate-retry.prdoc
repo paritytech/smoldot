@@ -1,0 +1,5 @@
+changes:
+  - section: fixed
+    description: |
+      `SyncService::block_query` and `SyncService::block_query_unknown_number` now validate each block reply against caller-provided checks, ban peers returning invalid non-empty replies, and retry the next peer instead of immediately failing `chainHead_v1_body` or returning `null` from `chain_getBlock`.
+related: [3391]
