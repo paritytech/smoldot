@@ -1,0 +1,4 @@
+changes:
+  - section: fixed
+    description: |
+      Removed unreachable stake.plus and Helikon bootnodes from the demo chain specifications.
